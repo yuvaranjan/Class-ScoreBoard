@@ -23,6 +23,7 @@ import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ImageView
@@ -31,14 +32,18 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * Persistent foreground service that renders the floating classroom scoreboard
@@ -95,6 +100,8 @@ class ScoreOverlayService : Service() {
     private var lastTapTimeMs = 0L
     private var resetArmed = false
     private var overlayAttached = false
+    private var fallbackSyncJob: Job? = null
+    private var lastRemoteEventAtMs = 0L
 
     // Drag tracking
     private var dragStartRawX = 0f
@@ -143,6 +150,8 @@ class ScoreOverlayService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        fallbackSyncJob?.cancel()
+        fallbackSyncJob = null
         serviceScope.cancel()
         SupabaseSyncClient.disconnectRealtime()
         if (overlayAttached) {
@@ -413,15 +422,77 @@ class ScoreOverlayService : Service() {
             stopSelf()
         }
 
-        collapsedDot.setOnClickListener {
-            store.isCollapsed = false
-            setOverlayState(OverlayState.ACTIVE_PILL)
+        // Directly draggable minimized dot: tap to restore, long-press for Action Menu, drag to move
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong()
+        var dotDownRawX = 0f
+        var dotDownRawY = 0f
+        var dotStartWinX = 0
+        var dotStartWinY = 0
+        var dotDragged = false
+        var dotLongPressed = false
+        val dotLongPressRunnable = Runnable {
+            if (!dotDragged && currentState == OverlayState.COLLAPSED_DOT) {
+                dotLongPressed = true
+                store.isCollapsed = false
+                setOverlayState(OverlayState.ACTION_MENU)
+                clampExpandedPosition()
+            }
         }
 
-        collapsedDot.setOnLongClickListener {
-            store.isCollapsed = false
-            setOverlayState(OverlayState.ACTION_MENU)
-            true
+        collapsedDot.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dotDownRawX = event.rawX
+                    dotDownRawY = event.rawY
+                    dotStartWinX = layoutParams.x
+                    dotStartWinY = layoutParams.y
+                    dotDragged = false
+                    dotLongPressed = false
+                    mainHandler.removeCallbacks(dotLongPressRunnable)
+                    mainHandler.postDelayed(dotLongPressRunnable, longPressTimeoutMs)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - dotDownRawX
+                    val dy = event.rawY - dotDownRawY
+                    if (!dotDragged && hypot(dx, dy) > touchSlop) {
+                        dotDragged = true
+                        mainHandler.removeCallbacks(dotLongPressRunnable)
+                    }
+                    if (dotDragged) {
+                        val (clampedX, clampedY) = clampWindowPosition(
+                            dotStartWinX + dx.toInt(),
+                            dotStartWinY + dy.toInt()
+                        )
+                        layoutParams.x = clampedX
+                        layoutParams.y = clampedY
+                        if (overlayAttached) {
+                            windowManager.updateViewLayout(overlayRoot, layoutParams)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(dotLongPressRunnable)
+                    if (dotDragged) {
+                        saveNormalizedPosition()
+                    } else if (!dotLongPressed) {
+                        store.isCollapsed = false
+                        setOverlayState(OverlayState.ACTIVE_PILL)
+                        clampExpandedPosition()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(dotLongPressRunnable)
+                    if (dotDragged) {
+                        saveNormalizedPosition()
+                    }
+                    true
+                }
+                else -> false
+            }
         }
     }
 
@@ -444,7 +515,13 @@ class ScoreOverlayService : Service() {
         val joinCode = store.joinCode
         if (!store.isPaired || joinCode == null) return
 
-        SupabaseSyncClient.broadcastScoreUpdate(updated.id, updated.scoreA, updated.scoreB)
+        SupabaseSyncClient.broadcastScoreUpdate(
+            subjectId = updated.id,
+            scoreA = updated.scoreA,
+            scoreB = updated.scoreB,
+            team = team,
+            delta = delta
+        )
         serviceScope.launch {
             val res = SupabaseSyncClient.adjustScore(joinCode, updated.id, team, delta)
             res.onSuccess { (serverA, serverB) ->
@@ -468,7 +545,7 @@ class ScoreOverlayService : Service() {
         val joinCode = store.joinCode
         if (!store.isPaired || joinCode == null) return
 
-        SupabaseSyncClient.broadcastScoreUpdate(updated.id, 0, 0)
+        SupabaseSyncClient.broadcastScoreUpdate(updated.id, 0, 0, isReset = true)
         serviceScope.launch {
             val res = SupabaseSyncClient.resetSubjectScores(joinCode, updated.id)
             if (res.isFailure) {
@@ -485,12 +562,22 @@ class ScoreOverlayService : Service() {
         }
         serviceScope.launch {
             SupabaseSyncClient.events.collect { event ->
+                lastRemoteEventAtMs = SystemClock.elapsedRealtime()
                 when (event) {
                     is RemoteEvent.ScoreUpdate -> {
-                        store.applyRemoteScore(event.subjectId, event.scoreA, event.scoreB)
+                        val currentSubj = store.getSubjects().find { it.id == event.subjectId }
+                        val (newA, newB) = when {
+                            event.isReset -> 0 to 0
+                            event.team == "A" && event.delta != null && currentSubj != null ->
+                                (currentSubj.scoreA + event.delta).coerceAtLeast(0) to currentSubj.scoreB
+                            event.team == "B" && event.delta != null && currentSubj != null ->
+                                currentSubj.scoreA to (currentSubj.scoreB + event.delta).coerceAtLeast(0)
+                            else -> event.scoreA to event.scoreB
+                        }
+                        store.applyRemoteScore(event.subjectId, newA, newB)
                         if (store.activeSubject().id == event.subjectId) {
-                            tvScoreA.text = formatScore(event.scoreA)
-                            tvScoreB.text = formatScore(event.scoreB)
+                            tvScoreA.text = formatScore(newA)
+                            tvScoreB.text = formatScore(newB)
                         }
                     }
                     is RemoteEvent.SubjectChange -> {
@@ -512,9 +599,26 @@ class ScoreOverlayService : Service() {
         val classroomId = store.classroomId
         if (store.isPaired && classroomId != null) {
             SupabaseSyncClient.connectRealtime(classroomId)
+            startFallbackSyncLoop()
         } else {
+            fallbackSyncJob?.cancel()
+            fallbackSyncJob = null
             SupabaseSyncClient.disconnectRealtime()
             updateSyncDot(SyncStatus.OFFLINE)
+        }
+    }
+
+    private fun startFallbackSyncLoop() {
+        if (fallbackSyncJob?.isActive == true) return
+        fallbackSyncJob = serviceScope.launch {
+            while (isActive) {
+                delay(FALLBACK_SYNC_INTERVAL_MS)
+                if (!store.isPaired) break
+                val sinceLastEvent = SystemClock.elapsedRealtime() - lastRemoteEventAtMs
+                if (sinceLastEvent >= FALLBACK_SYNC_STALE_MS && store.getPendingActions().isEmpty()) {
+                    reconcileWithServer()
+                }
+            }
         }
     }
 
@@ -693,6 +797,27 @@ class ScoreOverlayService : Service() {
         return rawX.coerceIn(margin, maxX) to rawY.coerceIn(margin, maxY)
     }
 
+    private fun clampExpandedPosition() {
+        overlayRoot.post {
+            val dm = resources.displayMetrics
+            val margin = dpToPx(8)
+            val viewW = overlayRoot.width.takeIf { it > 0 } ?: dpToPx(280)
+            val viewH = overlayRoot.height.takeIf { it > 0 } ?: dpToPx(110)
+            val maxX = (dm.widthPixels - viewW - margin).coerceAtLeast(margin)
+            val maxY = (dm.heightPixels - viewH - margin).coerceAtLeast(margin)
+            val clampedX = layoutParams.x.coerceIn(margin, maxX)
+            val clampedY = layoutParams.y.coerceIn(margin, maxY)
+            if (clampedX != layoutParams.x || clampedY != layoutParams.y) {
+                layoutParams.x = clampedX
+                layoutParams.y = clampedY
+                if (overlayAttached) {
+                    windowManager.updateViewLayout(overlayRoot, layoutParams)
+                }
+                saveNormalizedPosition()
+            }
+        }
+    }
+
     private fun saveNormalizedPosition() {
         val dm = resources.displayMetrics
         val margin = dpToPx(12)
@@ -774,6 +899,8 @@ class ScoreOverlayService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val TAP_DEBOUNCE_MS = 250L
         private const val RESET_CONFIRM_TIMEOUT_MS = 3000L
+        private const val FALLBACK_SYNC_INTERVAL_MS = 15_000L
+        private const val FALLBACK_SYNC_STALE_MS = 12_000L
 
         const val ACTION_START = "com.yuvaranjan.classscoreboard.action.START"
         const val ACTION_STOP = "com.yuvaranjan.classscoreboard.action.STOP"

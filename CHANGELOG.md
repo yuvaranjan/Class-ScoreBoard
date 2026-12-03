@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03
+
+### Added
+- **Custom App Icon & Web Favicon**:
+  - Designed a custom split blue/red scoreboard Android adaptive launcher icon (`ic_launcher_background.xml`, `ic_launcher_foreground.xml`) with live sync dot and `A` / `B` badges.
+  - Added matching Web favicon and PWA icon (`web/src/app/icon.svg`, `web/public/icon.svg`, `web/src/app/layout.tsx`) and bumped service worker cache to `classscoreboard-v2.3-shell`.
+
+### Fixed
+- **Fast-Tap Off-by-One Sync Race (`web/src/app/remote/page.tsx`)**:
+  - Updated `persistSnapshot` to synchronize `snapshotRef.current` immediately before React state updates so rapid taps never read stale scores.
+  - Locked the in-flight outbox item (`inFlightIdRef`) against `coalesceQueue` merging while its RPC is in flight, and added an authoritative `get_classroom_state` reconcile after the outbox drains.
+
+### Release
+- Bumped `:mobile` to `versionCode = 5`, `versionName = "2.3"` and published signed APK at `releases/ClassScoreBoard-v2.3.apk`.
+
+## [2.2.0] - 2026-12-03
+
+### Added
+- **Ultra-Low-Bandwidth PWA & Two-Operator Sync Hardening (`web/public/sw.js`, `web/src/app/remote/page.tsx`, `web/src/lib/supabase.ts`)**:
+  - Stale-while-revalidate navigation for `/remote` (`classscoreboard-v2.2-shell`) with a 2s network fallback timeout for instant cold launches on 1-bar 4G.
+  - Single-flight coalesced outbox queue (`coalesceQueue`) with 350ms tap batching, 7.5s `AbortController` fetch timeout, exponential retry backoff (3s–15s), `visibilitychange`/`pageshow` wake-up flush, and a `Queued (N)` header badge.
+  - Non-clobbering delta broadcasts (`team` + `delta`) so two simultaneous operators (Team A and Team B) never overwrite each other, plus HTTP Broadcast fallback (`sendHttpBroadcast`) when flushing while the WebSocket is disconnected.
+- **Smartboard Fallback Reconcile (`ScoreOverlayService`, `SupabaseSyncClient`)**:
+  - Added non-clobbering `team`/`delta`/`reset` handling for `RemoteEvent.ScoreUpdate` and a lightweight 15s fallback reconcile loop when no recent broadcast has arrived.
+
+### Changed
+- **Android Overlay Minimize & Draggable Dot (`ScoreOverlayService`, `overlay_scoreboard.xml`)**:
+  - Renamed the Action Menu `Dot ●` button to `Minimize`.
+  - Made the minimized translucent floating dot directly draggable on touch (saving normalized coordinates) while preserving single-tap restore (with safe screen-edge clamping) and long-press Action Menu access.
+- **Release**:
+  - Bumped `:mobile` to `versionCode = 4`, `versionName = "2.2"` and published signed APK at `releases/ClassScoreBoard-v2.2.apk`.
+
 ## [2.1.0] - 2026-12-03
 
 ### Added

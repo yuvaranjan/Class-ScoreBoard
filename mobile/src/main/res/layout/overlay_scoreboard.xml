@@ -301,9 +301,10 @@
                     android:clickable="true"
                     android:focusable="false"
                     android:gravity="center"
-                    android:text="Dot ●"
+                    android:maxLines="1"
+                    android:text="Minimize"
                     android:textColor="#FFFFFF"
-                    android:textSize="13sp"
+                    android:textSize="12sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
@@ -367,7 +368,7 @@
         android:layout_height="48dp"
         android:alpha="0.35"
         android:clickable="true"
-        android:contentDescription="Restore scoreboard"
+        android:contentDescription="Minimized scoreboard — tap to restore or drag to move"
         android:elevation="6dp"
         android:focusable="false"
         android:src="@drawable/bg_collapsed_dot"

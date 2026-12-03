@@ -13,11 +13,56 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
-import { getSupabase } from "@/lib/supabase";
+import { getSupabase, sendHttpBroadcast } from "@/lib/supabase";
 import type { ClassroomSnapshot, QueuedAction, Subject } from "@/lib/types";
 
 const SNAPSHOT_KEY = "csb_v2_snapshot";
 const QUEUE_KEY = "csb_v2_queue";
+
+/**
+ * Merges consecutive ADJUST actions for the same classroom/subject/team and
+ * collapses consecutive SET_SUBJECT actions so 1-bar 4G sends minimal payloads.
+ * Never merges across a RESET boundary for the same subject.
+ */
+function coalesceQueue(
+  items: QueuedAction[],
+  lockedId: string | null = null
+): QueuedAction[] {
+  const result: QueuedAction[] = [];
+  for (const item of items) {
+    const prev = result[result.length - 1];
+    const canMergeWithPrev = prev && prev.id !== lockedId;
+    if (
+      canMergeWithPrev &&
+      item.type === "ADJUST" &&
+      prev.type === "ADJUST" &&
+      prev.join_code === item.join_code &&
+      prev.subject_id === item.subject_id &&
+      prev.team === item.team
+    ) {
+      const mergedDelta = (prev.delta ?? 0) + (item.delta ?? 0);
+      if (mergedDelta === 0) {
+        result.pop();
+      } else {
+        result[result.length - 1] = { ...prev, delta: mergedDelta };
+      }
+      continue;
+    }
+
+    if (
+      canMergeWithPrev &&
+      item.type === "SET_SUBJECT" &&
+      prev.type === "SET_SUBJECT" &&
+      prev.join_code === item.join_code
+    ) {
+      result[result.length - 1] = item;
+      continue;
+    }
+
+    result.push(item);
+  }
+  return result;
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -33,15 +78,24 @@ function RemoteCompanionInner() {
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "offline">("offline");
   const [resetArmed, setResetArmed] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [pendingCount, setPendingCount] = useState(0);
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isFlushingRef = useRef(false);
+  const inFlightIdRef = useRef<string | null>(null);
+  const retryAttemptRef = useRef(0);
+  const liveStatusRef = useRef(liveStatus);
+  liveStatusRef.current = liveStatus;
   const snapshotRef = useRef<ClassroomSnapshot | null>(null);
   snapshotRef.current = snapshot;
 
-  // Save snapshot to localStorage
+  // Save snapshot to localStorage (update ref synchronously so rapid taps never read stale state)
   const persistSnapshot = useCallback((next: ClassroomSnapshot | null) => {
+    snapshotRef.current = next;
     setSnapshot(next);
     if (typeof window === "undefined") return;
     if (next) {
@@ -62,6 +116,7 @@ function RemoteCompanionInner() {
   }, []);
 
   const writeQueue = useCallback((items: QueuedAction[]) => {
+    setPendingCount(items.length);
     if (typeof window === "undefined") return;
     localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
   }, []);
@@ -101,6 +156,7 @@ function RemoteCompanionInner() {
         localStorage.removeItem(SNAPSHOT_KEY);
       }
     }
+    setPendingCount(readQueue().length);
 
     const codeParam = searchParams.get("code");
     if (codeParam) {
@@ -116,58 +172,146 @@ function RemoteCompanionInner() {
     return () => window.removeEventListener("beforeinstallprompt", onBeforeInstall);
   }, [pairWithCode, searchParams]);
 
-  const flushQueue = useCallback(async () => {
-    const queue = readQueue();
-    if (queue.length === 0) return;
-    const supabase = getSupabase();
-    const remaining: QueuedAction[] = [];
+  const flushQueueRef = useRef<() => Promise<void>>(async () => {});
 
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i];
-      try {
-        if (item.type === "ADJUST" && item.team && item.delta !== undefined) {
-          const { error: err } = await supabase.rpc("adjust_score", {
-            p_join_code: item.join_code,
-            p_subject_id: item.subject_id,
-            p_team: item.team,
-            p_delta: item.delta,
-            p_source: "companion",
-          });
-          if (err) throw err;
-        } else if (item.type === "RESET") {
-          const { error: err } = await supabase.rpc("reset_subject_scores", {
-            p_join_code: item.join_code,
-            p_subject_id: item.subject_id,
-            p_source: "companion",
-          });
-          if (err) throw err;
-        } else if (item.type === "SET_SUBJECT") {
-          const { error: err } = await supabase.rpc("set_active_subject", {
-            p_join_code: item.join_code,
-            p_subject_id: item.subject_id,
-          });
-          if (err) throw err;
-        }
-      } catch {
-        remaining.push(...queue.slice(i));
-        break;
-      }
+  const scheduleRetry = useCallback((delayOverrideMs?: number) => {
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    const delayMs =
+      delayOverrideMs ??
+      Math.min(15_000, 3000 * Math.pow(2, Math.min(retryAttemptRef.current, 3)));
+    if (delayOverrideMs === undefined) {
+      retryAttemptRef.current += 1;
     }
-    writeQueue(remaining);
-  }, [readQueue, writeQueue]);
+    retryTimerRef.current = setTimeout(() => {
+      retryTimerRef.current = null;
+      void flushQueueRef.current();
+    }, delayMs);
+  }, []);
+
+  const flushQueue = useCallback(async () => {
+    if (isFlushingRef.current) return;
+    const coalesced = coalesceQueue(readQueue());
+    if (coalesced.length === 0) {
+      writeQueue([]);
+      return;
+    }
+
+    isFlushingRef.current = true;
+    writeQueue(coalesced);
+
+    const supabase = getSupabase();
+    let flushedAny = false;
+    let failed = false;
+
+    try {
+      for (const item of coalesced) {
+        inFlightIdRef.current = item.id;
+        try {
+          if (item.type === "ADJUST" && item.team && item.delta !== undefined) {
+            const { error: err } = await supabase.rpc("adjust_score", {
+              p_join_code: item.join_code,
+              p_subject_id: item.subject_id,
+              p_team: item.team,
+              p_delta: item.delta,
+              p_source: "companion",
+            });
+            if (err) throw err;
+          } else if (item.type === "RESET") {
+            const { error: err } = await supabase.rpc("reset_subject_scores", {
+              p_join_code: item.join_code,
+              p_subject_id: item.subject_id,
+              p_source: "companion",
+            });
+            if (err) throw err;
+          } else if (item.type === "SET_SUBJECT") {
+            const { error: err } = await supabase.rpc("set_active_subject", {
+              p_join_code: item.join_code,
+              p_subject_id: item.subject_id,
+            });
+            if (err) throw err;
+          }
+
+          flushedAny = true;
+          // Remove only the succeeded item so any taps made while in-flight are preserved
+          const current = readQueue();
+          writeQueue(current.filter((q) => q.id !== item.id));
+        } catch {
+          failed = true;
+          break;
+        } finally {
+          inFlightIdRef.current = null;
+        }
+      }
+    } finally {
+      inFlightIdRef.current = null;
+      isFlushingRef.current = false;
+    }
+
+    const remaining = readQueue();
+    if (remaining.length === 0) {
+      retryAttemptRef.current = 0;
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+
+      if (flushedAny && snapshotRef.current) {
+        const cur = snapshotRef.current;
+        if (liveStatusRef.current === "live" && channelRef.current) {
+          void channelRef.current.send({
+            type: "broadcast",
+            event: "classroom_refresh",
+            payload: {},
+          });
+        } else {
+          void sendHttpBroadcast(cur.classroom_id, "classroom_refresh", {});
+        }
+
+        // Authoritative reconcile after flush so phone matches Postgres/Android
+        const { data } = await supabase.rpc("get_classroom_state", {
+          p_join_code: cur.join_code,
+        });
+        if (data && readQueue().length === 0) {
+          persistSnapshot(data as ClassroomSnapshot);
+        }
+      }
+    } else if (failed) {
+      scheduleRetry();
+    } else {
+      // New items arrived while we were flushing; coalesce and send right away
+      scheduleRetry(350);
+    }
+  }, [persistSnapshot, readQueue, scheduleRetry, writeQueue]);
+
+  flushQueueRef.current = flushQueue;
+
+  const enqueueAction = useCallback(
+    (action: QueuedAction, delayMs: number) => {
+      const next = coalesceQueue([...readQueue(), action], inFlightIdRef.current);
+      writeQueue(next);
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = setTimeout(() => {
+        flushTimerRef.current = null;
+        void flushQueue();
+      }, delayMs);
+    },
+    [flushQueue, readQueue, writeQueue]
+  );
 
   const reconcileState = useCallback(
     async (code: string) => {
       await flushQueue();
+      if (readQueue().length > 0) return;
+
       const supabase = getSupabase();
       const { data } = await supabase.rpc("get_classroom_state", {
         p_join_code: code,
       });
-      if (data) {
+      if (data && readQueue().length === 0) {
         persistSnapshot(data as ClassroomSnapshot);
       }
     },
-    [flushQueue, persistSnapshot]
+    [flushQueue, persistSnapshot, readQueue]
   );
 
   // Realtime Broadcast subscription
@@ -186,16 +330,31 @@ function RemoteCompanionInner() {
       .on("broadcast", { event: "score_update" }, ({ payload }) => {
         const cur = snapshotRef.current;
         if (!cur) return;
-        const { subject_id, score_a, score_b } = payload as {
+        const { subject_id, score_a, score_b, team, delta, reset } = payload as {
           subject_id: string;
-          score_a: number;
-          score_b: number;
+          score_a?: number;
+          score_b?: number;
+          team?: "A" | "B";
+          delta?: number;
+          reset?: boolean;
         };
         persistSnapshot({
           ...cur,
-          subjects: cur.subjects.map((s) =>
-            s.id === subject_id ? { ...s, score_a, score_b } : s
-          ),
+          subjects: cur.subjects.map((s) => {
+            if (s.id !== subject_id) return s;
+            if (reset) return { ...s, score_a: 0, score_b: 0 };
+            if (team === "A" && typeof delta === "number") {
+              return { ...s, score_a: Math.max(0, s.score_a + delta) };
+            }
+            if (team === "B" && typeof delta === "number") {
+              return { ...s, score_b: Math.max(0, s.score_b + delta) };
+            }
+            return {
+              ...s,
+              score_a: typeof score_a === "number" ? score_a : s.score_a,
+              score_b: typeof score_b === "number" ? score_b : s.score_b,
+            };
+          }),
         });
       })
       .on("broadcast", { event: "subject_change" }, ({ payload }) => {
@@ -225,16 +384,32 @@ function RemoteCompanionInner() {
 
     const onOnline = () => {
       const cur = snapshotRef.current;
-      if (cur) reconcileState(cur.join_code);
+      if (cur) void reconcileState(cur.join_code);
+    };
+    const onWake = () => {
+      if (document.visibilityState && document.visibilityState !== "visible") return;
+      const cur = snapshotRef.current;
+      if (!cur) return;
+      if (readQueue().length > 0) {
+        void flushQueue();
+      } else if (liveStatusRef.current === "live") {
+        void reconcileState(cur.join_code);
+      }
     };
     window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("pageshow", onWake);
 
     return () => {
       window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("pageshow", onWake);
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       supabase.removeChannel(channel);
       channelRef.current = null;
     };
-  }, [snapshot?.classroom_id, snapshot?.join_code, persistSnapshot, reconcileState]);
+  }, [snapshot?.classroom_id, snapshot?.join_code, flushQueue, persistSnapshot, readQueue, reconcileState]);
 
   const activeIndex = snapshot
     ? Math.max(
@@ -244,68 +419,62 @@ function RemoteCompanionInner() {
     : 0;
   const activeSubject: Subject | null = snapshot?.subjects[activeIndex] ?? null;
 
-  const adjustScore = async (team: "A" | "B", delta: number) => {
-    if (!snapshot || !activeSubject) return;
+  const adjustScore = (team: "A" | "B", delta: number) => {
+    const cur = snapshotRef.current;
+    if (!cur) return;
+    const curSubject =
+      cur.subjects.find((s) => s.id === cur.active_subject_id) ?? cur.subjects[0];
+    if (!curSubject) return;
+
     const nextA =
-      team === "A" ? Math.max(0, activeSubject.score_a + delta) : activeSubject.score_a;
+      team === "A" ? Math.max(0, curSubject.score_a + delta) : curSubject.score_a;
     const nextB =
-      team === "B" ? Math.max(0, activeSubject.score_b + delta) : activeSubject.score_b;
+      team === "B" ? Math.max(0, curSubject.score_b + delta) : curSubject.score_b;
 
     // 0ms optimistic UI
     persistSnapshot({
-      ...snapshot,
-      subjects: snapshot.subjects.map((s) =>
-        s.id === activeSubject.id ? { ...s, score_a: nextA, score_b: nextB } : s
+      ...cur,
+      subjects: cur.subjects.map((s) =>
+        s.id === curSubject.id ? { ...s, score_a: nextA, score_b: nextB } : s
       ),
     });
 
-    // Sub-100ms Realtime Broadcast
-    channelRef.current?.send({
-      type: "broadcast",
-      event: "score_update",
-      payload: { subject_id: activeSubject.id, score_a: nextA, score_b: nextB },
-    });
-
-    // Atomic Postgres RPC with offline queue fallback
-    const supabase = getSupabase();
-    const { data, error: err } = await supabase.rpc("adjust_score", {
-      p_join_code: snapshot.join_code,
-      p_subject_id: activeSubject.id,
-      p_team: team,
-      p_delta: delta,
-      p_source: "companion",
-    });
-
-    if (err) {
-      writeQueue([
-        ...readQueue(),
-        {
-          id: crypto.randomUUID(),
-          join_code: snapshot.join_code,
-          subject_id: activeSubject.id,
-          type: "ADJUST",
+    // Sub-100ms non-clobbering Realtime Broadcast
+    if (liveStatusRef.current === "live") {
+      void channelRef.current?.send({
+        type: "broadcast",
+        event: "score_update",
+        payload: {
+          subject_id: curSubject.id,
           team,
           delta,
+          score_a: nextA,
+          score_b: nextB,
         },
-      ]);
-    } else if (data) {
-      const res = data as { subject_id: string; score_a: number; score_b: number };
-      const cur = snapshotRef.current;
-      if (cur) {
-        persistSnapshot({
-          ...cur,
-          subjects: cur.subjects.map((s) =>
-            s.id === res.subject_id
-              ? { ...s, score_a: res.score_a, score_b: res.score_b }
-              : s
-          ),
-        });
-      }
+      });
     }
+
+    // Coalesced single-flight outbox (prevents rubber-banding & batches rapid taps)
+    enqueueAction(
+      {
+        id: crypto.randomUUID(),
+        join_code: cur.join_code,
+        subject_id: curSubject.id,
+        type: "ADJUST",
+        team,
+        delta,
+      },
+      350
+    );
   };
 
-  const handleReset = async () => {
-    if (!snapshot || !activeSubject) return;
+  const handleReset = () => {
+    const cur = snapshotRef.current;
+    if (!cur) return;
+    const curSubject =
+      cur.subjects.find((s) => s.id === cur.active_subject_id) ?? cur.subjects[0];
+    if (!curSubject) return;
+
     if (!resetArmed) {
       setResetArmed(true);
       if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
@@ -317,68 +486,61 @@ function RemoteCompanionInner() {
     if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
 
     persistSnapshot({
-      ...snapshot,
-      subjects: snapshot.subjects.map((s) =>
-        s.id === activeSubject.id ? { ...s, score_a: 0, score_b: 0 } : s
+      ...cur,
+      subjects: cur.subjects.map((s) =>
+        s.id === curSubject.id ? { ...s, score_a: 0, score_b: 0 } : s
       ),
     });
 
-    channelRef.current?.send({
-      type: "broadcast",
-      event: "score_update",
-      payload: { subject_id: activeSubject.id, score_a: 0, score_b: 0 },
-    });
-
-    const supabase = getSupabase();
-    const { error: err } = await supabase.rpc("reset_subject_scores", {
-      p_join_code: snapshot.join_code,
-      p_subject_id: activeSubject.id,
-      p_source: "companion",
-    });
-
-    if (err) {
-      writeQueue([
-        ...readQueue(),
-        {
-          id: crypto.randomUUID(),
-          join_code: snapshot.join_code,
-          subject_id: activeSubject.id,
-          type: "RESET",
-        },
-      ]);
+    if (liveStatusRef.current === "live") {
+      void channelRef.current?.send({
+        type: "broadcast",
+        event: "score_update",
+        payload: { subject_id: curSubject.id, score_a: 0, score_b: 0, reset: true },
+      });
     }
+
+    enqueueAction(
+      {
+        id: crypto.randomUUID(),
+        join_code: cur.join_code,
+        subject_id: curSubject.id,
+        type: "RESET",
+      },
+      0
+    );
   };
 
-  const switchSubjectByOffset = async (offset: number) => {
-    if (!snapshot || snapshot.subjects.length <= 1) return;
-    const len = snapshot.subjects.length;
-    const nextIdx = ((activeIndex + offset) % len + len) % len;
-    const nextSubj = snapshot.subjects[nextIdx];
+  const switchSubjectByOffset = (offset: number) => {
+    const cur = snapshotRef.current;
+    if (!cur || cur.subjects.length <= 1) return;
+    const len = cur.subjects.length;
+    const curIdx = Math.max(
+      0,
+      cur.subjects.findIndex((s) => s.id === cur.active_subject_id)
+    );
+    const nextIdx = ((curIdx + offset) % len + len) % len;
+    const nextSubj = cur.subjects[nextIdx];
 
-    persistSnapshot({ ...snapshot, active_subject_id: nextSubj.id });
+    persistSnapshot({ ...cur, active_subject_id: nextSubj.id });
 
-    channelRef.current?.send({
-      type: "broadcast",
-      event: "subject_change",
-      payload: { subject_id: nextSubj.id },
-    });
-
-    const supabase = getSupabase();
-    const { error: err } = await supabase.rpc("set_active_subject", {
-      p_join_code: snapshot.join_code,
-      p_subject_id: nextSubj.id,
-    });
-    if (err) {
-      writeQueue([
-        ...readQueue(),
-        {
-          id: crypto.randomUUID(),
-          join_code: snapshot.join_code,
-          subject_id: nextSubj.id,
-          type: "SET_SUBJECT",
-        },
-      ]);
+    if (liveStatusRef.current === "live") {
+      void channelRef.current?.send({
+        type: "broadcast",
+        event: "subject_change",
+        payload: { subject_id: nextSubj.id },
+      });
     }
+
+    enqueueAction(
+      {
+        id: crypto.randomUUID(),
+        join_code: cur.join_code,
+        subject_id: nextSubj.id,
+        type: "SET_SUBJECT",
+      },
+      0
+    );
   };
 
   if (!snapshot) {
@@ -452,11 +614,16 @@ function RemoteCompanionInner() {
                 <>
                   <WifiOff className="h-3.5 w-3.5 text-amber-400" />
                   <span className="text-amber-400">
-                    {liveStatus === "connecting" ? "Connecting" : "Offline Queue"}
+                    {liveStatus === "connecting" ? "Connecting" : "Offline"}
                   </span>
                 </>
               )}
             </span>
+            {pendingCount > 0 && (
+              <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+                Queued ({pendingCount})
+              </span>
+            )}
           </div>
         </div>
 
@@ -486,7 +653,7 @@ function RemoteCompanionInner() {
             type="button"
             onClick={() => {
               persistSnapshot(null);
-              localStorage.removeItem(QUEUE_KEY);
+              writeQueue([]);
               setJoinCodeInput("");
             }}
             className="rounded-xl p-2 text-red-400 hover:bg-slate-800"

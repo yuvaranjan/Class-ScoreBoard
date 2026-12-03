@@ -27,7 +27,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed class RemoteEvent {
-    data class ScoreUpdate(val subjectId: String, val scoreA: Int, val scoreB: Int) : RemoteEvent()
+    data class ScoreUpdate(
+        val subjectId: String,
+        val scoreA: Int,
+        val scoreB: Int,
+        val team: String? = null,
+        val delta: Int? = null,
+        val isReset: Boolean = false
+    ) : RemoteEvent()
     data class SubjectChange(val subjectId: String) : RemoteEvent()
     data object ClassroomRefresh : RemoteEvent()
 }
@@ -191,11 +198,17 @@ object SupabaseSyncClient {
                 "score_update" -> {
                     val subjectId = data.optString("subject_id")
                     if (subjectId.isNotBlank()) {
+                        val team = data.optString("team").takeIf { it == "A" || it == "B" }
+                        val delta = if (data.has("delta")) data.optInt("delta") else null
+                        val isReset = data.optBoolean("reset", false)
                         _events.tryEmit(
                             RemoteEvent.ScoreUpdate(
                                 subjectId = subjectId,
                                 scoreA = data.optInt("score_a", 0),
-                                scoreB = data.optInt("score_b", 0)
+                                scoreB = data.optInt("score_b", 0),
+                                team = team,
+                                delta = delta,
+                                isReset = isReset
                             )
                         )
                     }
@@ -213,13 +226,23 @@ object SupabaseSyncClient {
         }
     }
 
-    fun broadcastScoreUpdate(subjectId: String, scoreA: Int, scoreB: Int) {
+    fun broadcastScoreUpdate(
+        subjectId: String,
+        scoreA: Int,
+        scoreB: Int,
+        team: String? = null,
+        delta: Int? = null,
+        isReset: Boolean = false
+    ) {
         sendBroadcast(
             event = "score_update",
             payload = JSONObject().apply {
                 put("subject_id", subjectId)
                 put("score_a", scoreA)
                 put("score_b", scoreB)
+                if (team != null) put("team", team)
+                if (delta != null) put("delta", delta)
+                if (isReset) put("reset", true)
             }
         )
     }
