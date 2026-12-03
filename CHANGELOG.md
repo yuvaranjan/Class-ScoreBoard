@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-03
+
+### Added
+- **Custom App Icon & Web Favicon**:
+  - Designed a custom split blue/red scoreboard Android adaptive launcher icon (`ic_launcher_background.xml`, `ic_launcher_foreground.xml`) with live sync dot and `A` / `B` badges.
+  - Added matching Web favicon and PWA icon (`web/src/app/icon.svg`, `web/public/icon.svg`, `web/src/app/layout.tsx`) and bumped service worker cache to `classscoreboard-v2.3-shell`.
+
+### Fixed
+- **Fast-Tap Off-by-One Sync Race (`web/src/app/remote/page.tsx`)**:
+  - Updated `persistSnapshot` to synchronize `snapshotRef.current` immediately before React state updates so rapid taps never read stale scores.
+  - Locked the in-flight outbox item (`inFlightIdRef`) against `coalesceQueue` merging while its RPC is in flight, and added an authoritative `get_classroom_state` reconcile after the outbox drains.
+
+### Release
+- Bumped `:mobile` to `versionCode = 5`, `versionName = "2.3"` and published signed APK at `releases/ClassScoreBoard-v2.3.apk`.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added

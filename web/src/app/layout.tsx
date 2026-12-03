@@ -6,6 +6,11 @@ export const metadata: Metadata = {
   title: "ClassScoreBoard v2",
   description: "Fast cloud-synced classroom scoreboard, admin dashboard, and installable PWA companion.",
   manifest: "/manifest.json",
+  icons: {
+    icon: "/icon.svg",
+    shortcut: "/icon.svg",
+    apple: "/icon.svg",
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",

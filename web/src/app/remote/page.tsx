@@ -24,13 +24,17 @@ const QUEUE_KEY = "csb_v2_queue";
  * collapses consecutive SET_SUBJECT actions so 1-bar 4G sends minimal payloads.
  * Never merges across a RESET boundary for the same subject.
  */
-function coalesceQueue(items: QueuedAction[]): QueuedAction[] {
+function coalesceQueue(
+  items: QueuedAction[],
+  lockedId: string | null = null
+): QueuedAction[] {
   const result: QueuedAction[] = [];
   for (const item of items) {
     const prev = result[result.length - 1];
+    const canMergeWithPrev = prev && prev.id !== lockedId;
     if (
+      canMergeWithPrev &&
       item.type === "ADJUST" &&
-      prev &&
       prev.type === "ADJUST" &&
       prev.join_code === item.join_code &&
       prev.subject_id === item.subject_id &&
@@ -46,8 +50,8 @@ function coalesceQueue(items: QueuedAction[]): QueuedAction[] {
     }
 
     if (
+      canMergeWithPrev &&
       item.type === "SET_SUBJECT" &&
-      prev &&
       prev.type === "SET_SUBJECT" &&
       prev.join_code === item.join_code
     ) {
@@ -82,14 +86,16 @@ function RemoteCompanionInner() {
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFlushingRef = useRef(false);
+  const inFlightIdRef = useRef<string | null>(null);
   const retryAttemptRef = useRef(0);
   const liveStatusRef = useRef(liveStatus);
   liveStatusRef.current = liveStatus;
   const snapshotRef = useRef<ClassroomSnapshot | null>(null);
   snapshotRef.current = snapshot;
 
-  // Save snapshot to localStorage
+  // Save snapshot to localStorage (update ref synchronously so rapid taps never read stale state)
   const persistSnapshot = useCallback((next: ClassroomSnapshot | null) => {
+    snapshotRef.current = next;
     setSnapshot(next);
     if (typeof window === "undefined") return;
     if (next) {
@@ -199,6 +205,7 @@ function RemoteCompanionInner() {
 
     try {
       for (const item of coalesced) {
+        inFlightIdRef.current = item.id;
         try {
           if (item.type === "ADJUST" && item.team && item.delta !== undefined) {
             const { error: err } = await supabase.rpc("adjust_score", {
@@ -231,9 +238,12 @@ function RemoteCompanionInner() {
         } catch {
           failed = true;
           break;
+        } finally {
+          inFlightIdRef.current = null;
         }
       }
     } finally {
+      inFlightIdRef.current = null;
       isFlushingRef.current = false;
     }
 
@@ -256,6 +266,14 @@ function RemoteCompanionInner() {
         } else {
           void sendHttpBroadcast(cur.classroom_id, "classroom_refresh", {});
         }
+
+        // Authoritative reconcile after flush so phone matches Postgres/Android
+        const { data } = await supabase.rpc("get_classroom_state", {
+          p_join_code: cur.join_code,
+        });
+        if (data && readQueue().length === 0) {
+          persistSnapshot(data as ClassroomSnapshot);
+        }
       }
     } else if (failed) {
       scheduleRetry();
@@ -263,13 +281,13 @@ function RemoteCompanionInner() {
       // New items arrived while we were flushing; coalesce and send right away
       scheduleRetry(350);
     }
-  }, [readQueue, scheduleRetry, writeQueue]);
+  }, [persistSnapshot, readQueue, scheduleRetry, writeQueue]);
 
   flushQueueRef.current = flushQueue;
 
   const enqueueAction = useCallback(
     (action: QueuedAction, delayMs: number) => {
-      const next = coalesceQueue([...readQueue(), action]);
+      const next = coalesceQueue([...readQueue(), action], inFlightIdRef.current);
       writeQueue(next);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       flushTimerRef.current = setTimeout(() => {
@@ -402,17 +420,22 @@ function RemoteCompanionInner() {
   const activeSubject: Subject | null = snapshot?.subjects[activeIndex] ?? null;
 
   const adjustScore = (team: "A" | "B", delta: number) => {
-    if (!snapshot || !activeSubject) return;
+    const cur = snapshotRef.current;
+    if (!cur) return;
+    const curSubject =
+      cur.subjects.find((s) => s.id === cur.active_subject_id) ?? cur.subjects[0];
+    if (!curSubject) return;
+
     const nextA =
-      team === "A" ? Math.max(0, activeSubject.score_a + delta) : activeSubject.score_a;
+      team === "A" ? Math.max(0, curSubject.score_a + delta) : curSubject.score_a;
     const nextB =
-      team === "B" ? Math.max(0, activeSubject.score_b + delta) : activeSubject.score_b;
+      team === "B" ? Math.max(0, curSubject.score_b + delta) : curSubject.score_b;
 
     // 0ms optimistic UI
     persistSnapshot({
-      ...snapshot,
-      subjects: snapshot.subjects.map((s) =>
-        s.id === activeSubject.id ? { ...s, score_a: nextA, score_b: nextB } : s
+      ...cur,
+      subjects: cur.subjects.map((s) =>
+        s.id === curSubject.id ? { ...s, score_a: nextA, score_b: nextB } : s
       ),
     });
 
@@ -422,7 +445,7 @@ function RemoteCompanionInner() {
         type: "broadcast",
         event: "score_update",
         payload: {
-          subject_id: activeSubject.id,
+          subject_id: curSubject.id,
           team,
           delta,
           score_a: nextA,
@@ -435,8 +458,8 @@ function RemoteCompanionInner() {
     enqueueAction(
       {
         id: crypto.randomUUID(),
-        join_code: snapshot.join_code,
-        subject_id: activeSubject.id,
+        join_code: cur.join_code,
+        subject_id: curSubject.id,
         type: "ADJUST",
         team,
         delta,
@@ -446,7 +469,12 @@ function RemoteCompanionInner() {
   };
 
   const handleReset = () => {
-    if (!snapshot || !activeSubject) return;
+    const cur = snapshotRef.current;
+    if (!cur) return;
+    const curSubject =
+      cur.subjects.find((s) => s.id === cur.active_subject_id) ?? cur.subjects[0];
+    if (!curSubject) return;
+
     if (!resetArmed) {
       setResetArmed(true);
       if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
@@ -458,9 +486,9 @@ function RemoteCompanionInner() {
     if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
 
     persistSnapshot({
-      ...snapshot,
-      subjects: snapshot.subjects.map((s) =>
-        s.id === activeSubject.id ? { ...s, score_a: 0, score_b: 0 } : s
+      ...cur,
+      subjects: cur.subjects.map((s) =>
+        s.id === curSubject.id ? { ...s, score_a: 0, score_b: 0 } : s
       ),
     });
 
@@ -468,15 +496,15 @@ function RemoteCompanionInner() {
       void channelRef.current?.send({
         type: "broadcast",
         event: "score_update",
-        payload: { subject_id: activeSubject.id, score_a: 0, score_b: 0, reset: true },
+        payload: { subject_id: curSubject.id, score_a: 0, score_b: 0, reset: true },
       });
     }
 
     enqueueAction(
       {
         id: crypto.randomUUID(),
-        join_code: snapshot.join_code,
-        subject_id: activeSubject.id,
+        join_code: cur.join_code,
+        subject_id: curSubject.id,
         type: "RESET",
       },
       0
@@ -484,12 +512,17 @@ function RemoteCompanionInner() {
   };
 
   const switchSubjectByOffset = (offset: number) => {
-    if (!snapshot || snapshot.subjects.length <= 1) return;
-    const len = snapshot.subjects.length;
-    const nextIdx = ((activeIndex + offset) % len + len) % len;
-    const nextSubj = snapshot.subjects[nextIdx];
+    const cur = snapshotRef.current;
+    if (!cur || cur.subjects.length <= 1) return;
+    const len = cur.subjects.length;
+    const curIdx = Math.max(
+      0,
+      cur.subjects.findIndex((s) => s.id === cur.active_subject_id)
+    );
+    const nextIdx = ((curIdx + offset) % len + len) % len;
+    const nextSubj = cur.subjects[nextIdx];
 
-    persistSnapshot({ ...snapshot, active_subject_id: nextSubj.id });
+    persistSnapshot({ ...cur, active_subject_id: nextSubj.id });
 
     if (liveStatusRef.current === "live") {
       void channelRef.current?.send({
@@ -502,7 +535,7 @@ function RemoteCompanionInner() {
     enqueueAction(
       {
         id: crypto.randomUUID(),
-        join_code: snapshot.join_code,
+        join_code: cur.join_code,
         subject_id: nextSubj.id,
         type: "SET_SUBJECT",
       },

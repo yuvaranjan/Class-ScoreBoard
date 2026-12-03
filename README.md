@@ -4,7 +4,7 @@ A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ inte
 
 ---
 
-## Features (v2.2.0)
+## Features (v2.3.0)
 
 - **Always-on-top Floating Overlay (`WindowManager` + native XML views)**
   - **Active Subject & Sync Bar**: Displays the current subject name and live cloud sync indicator dot (`Green` = Live, `Amber` = Connecting/Syncing, `Red`/`Slate` = Offline) above the pill.
@@ -53,13 +53,13 @@ A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ inte
 Pre-built signed APKs are stored in [`releases/`](releases/).
 
 ### Option 1: USB Drive (Smart Board)
-1. Copy `releases/ClassScoreBoard-v2.2.apk` to a USB flash drive.
+1. Copy `releases/ClassScoreBoard-v2.3.apk` to a USB flash drive.
 2. Plug the USB drive into the smart board, open its File Manager, and tap the APK to install (allow **Install unknown apps** if prompted).
 3. Open **ClassScoreBoard**, grant **Display over other apps** and **Notifications**, enter your classroom **Join Code** (or use offline mode), and tap **Start Scoreboard**.
 
 ### Option 2: ADB (Phone or Smart Board)
 ```powershell
-adb install -r releases/ClassScoreBoard-v2.2.apk
+adb install -r releases/ClassScoreBoard-v2.3.apk
 ```
 
 ---
@@ -118,7 +118,7 @@ ClassScoreBoard/
 ├── tv/                                          # Default Android TV module (reserved)
 ├── docs/
 │   └── ARCHITECTURE.md                          # Technical architecture & sync design
-├── releases/                                    # Signed sideload-ready APKs (v1.0, v2.0, v2.1, v2.2)
+├── releases/                                    # Signed sideload-ready APKs (v1.0, v2.0, v2.1, v2.2, v2.3)
 ├── GEMINI.md                                    # Workspace rule enforcing documentation updates
 └── CHANGELOG.md                                 # Release history
 ```

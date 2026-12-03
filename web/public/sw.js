@@ -1,4 +1,4 @@
-const CACHE_NAME = "classscoreboard-v2.2-shell";
+const CACHE_NAME = "classscoreboard-v2.3-shell";
 const SHELL_URLS = ["/remote", "/", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

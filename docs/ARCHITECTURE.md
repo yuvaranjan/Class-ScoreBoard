@@ -76,14 +76,14 @@ To achieve sub-100ms syncing across smartboards, phone companions, and web dashb
 2. **Non-Clobbering Realtime Broadcast (`realtime:classroom:<classroom_id>`):** Both Android (`SupabaseSyncClient` over OkHttp WebSocket) and `web/` (`supabase-js` channel) broadcast lightweight `score_update` (carrying `team` + `delta` or `reset: true` so two simultaneous operators never overwrite each other) and `subject_change` frames directly over WebSockets.
 3. **Atomic Delta RPCs (`SECURITY DEFINER`):** Instead of sending absolute score overwrites, clients call `adjust_score(p_join_code, p_subject_id, p_team, p_delta, p_source)`, `reset_subject_scores(...)`, and `set_active_subject(...)`. Concurrent taps from smartboard + multiple phones never overwrite each other.
 4. **Admin-Only RLS + Join-Code Gating:** Direct table access (`classrooms`, `subjects`, `score_events`) is restricted to authenticated users present in `public.admins` (`is_admin()`). Devices never receive direct table access and authenticate actions via `join_code` inside `SECURITY DEFINER` RPCs.
-5. **Coalesced Offline-First Outbox & Fallback Sync:** On `/remote`, taps enter a single-flight `localStorage` outbox (`coalesceQueue` merges consecutive same-team `ADJUST` deltas with a 350ms debounce, 7.5s `AbortController` fetch timeout, 3s–15s retry backoff, `visibilitychange` wake-up flush, and HTTP Broadcast fallback via `/realtime/v1/api/broadcast`). On Android, `ScoreOverlayService` flushes `ScoreStore.pendingActions` on reconnect and runs a 15-second fallback reconcile when no recent broadcast has arrived.
+5. **Coalesced Offline-First Outbox & Fallback Sync:** On `/remote`, taps enter a single-flight `localStorage` outbox (`coalesceQueue` merges consecutive same-team `ADJUST` deltas with a 350ms debounce while locking any in-flight item via `inFlightIdRef`, paired with a 7.5s `AbortController` fetch timeout, 3s–15s retry backoff, `visibilitychange` wake-up flush, HTTP Broadcast fallback via `/realtime/v1/api/broadcast`, and post-flush `get_classroom_state` reconcile). On Android, `ScoreOverlayService` flushes `ScoreStore.pendingActions` on reconnect and runs a 15-second fallback reconcile when no recent broadcast has arrived.
 
 ---
 
 ## 6. Web Dashboard & Low-Bandwidth PWA (`web/`)
 
 - **Next.js App Router + Tailwind CSS** deployed on Vercel (`Root Directory = web`):
-  - `/remote`: Installable PWA (`public/manifest.json` + `public/sw.js` `classscoreboard-v2.2-shell` stale-while-revalidate navigation with 2s timeout fallback) with swipeable subject switcher, large `+1` tap zones, `-1`, two-tap `Reset`, `Queued (N)` badge, and `?code=` pairing.
+  - `/remote`: Installable PWA (`public/manifest.json` + `public/sw.js` `classscoreboard-v2.3-shell` stale-while-revalidate navigation with 2s timeout fallback) with swipeable subject switcher, large `+1` tap zones, `-1`, two-tap `Reset`, `Queued (N)` badge, and `?code=` pairing.
   - `/admin`: Supabase Auth admin console to create classrooms, rotate Join Codes, and add/remove subjects.
   - `/classroom/[id]`: Live classroom scoreboard and per-subject table.
 
