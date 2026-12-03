@@ -1,21 +1,30 @@
 # ClassScoreBoard
 
-A lightweight, offline-first floating scoreboard overlay for **Android 13+ interactive classroom smart boards** (tested on 75-inch 4K panels) and Android phones. Designed to stay visible on top of whiteboards, slides, PDFs, or browsers without stealing focus or blocking the on-screen keyboard.
+A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ interactive classroom smart boards** (tested on 75-inch 4K panels) and Android phones, paired with an **online Admin Dashboard** and **installable low-bandwidth Web PWA Companion**. Designed to stay visible on top of whiteboards, slides, PDFs, or browsers without stealing focus or blocking the on-screen keyboard.
 
 ---
 
-## Features (v1.0.0)
+## Features (v2.1.0)
 
 - **Always-on-top Floating Overlay (`WindowManager` + native XML views)**
+  - **Active Subject & Sync Bar**: Displays the current subject name and live cloud sync indicator dot (`Green` = Live, `Amber` = Connecting/Syncing, `Red`/`Slate` = Offline) above the pill.
   - **State A — Active Split Pill (`280dp × 76dp`)**: High-contrast Deep Blue (`#1E40AF`) vs Crimson (`#B91C1C`) halves with `32sp` tabular scores, `12sp` uppercase team labels, scale-pop animation, and `+1` flash feedback.
-  - **State B — Action Menu Drawer**: Long-press the pill (`~500ms`) to expand `-1 A`, `-1 B`, `Dot ●`, `Reset`, `Move`, and `Close` directly below (or above when anchored to a bottom corner).
-  - **State C — Collapsed Translucent Dot (`48dp × 48dp`, 35% opacity)**: Tucks away into the active corner with a split blue/red ring so it doesn't distract from lessons.
+  - **State B — Action Menu Drawer**: Long-press the pill (`~500ms`) to expand a **swipeable Subject Strip** (`◀  SUBJECT (1/N)  ▶`) plus `-1 A`, `-1 B`, `Dot ●`, `Reset`, `Move`, and `Close` directly below (or above when positioned in the bottom half of the screen).
+  - **State C — Drag Mode**: Tap `Move` to highlight the pill and drag it freely anywhere on screen; release to lock and save normalized coordinates.
+  - **State D — Collapsed Translucent Dot (`48dp × 48dp`, 35% opacity)**: Tucks away with a split blue/red ring so it doesn't distract from lessons.
+- **Fast Supabase Sync & Multi-Subject Classrooms (v2.0)**
+  - **Admin-Only Classroom Creation**: Admins sign into `/admin` to create classroom accounts, configure team names, manage multiple subjects per classroom, and generate/rotate 6-character **Join Codes**.
+  - **Sub-100ms Realtime Sync**: 0ms optimistic UI + Supabase Realtime Broadcast WebSockets + atomic Postgres `adjust_score` RPCs prevent concurrent smartboard/phone overwrites.
+  - **Offline-First Queue**: Score deltas and subject switches queue locally in `SharedPreferences` (Android) or `localStorage` (PWA) if Wi-Fi drops, then flush automatically on reconnect.
+- **Installable Web PWA Companion & Dashboard (`web/`)**
+  - **`/remote`**: Mobile-first installable PWA optimized for slow college Wi-Fi with swipeable subject switching, `+1`/`-1`, two-tap `Reset`, and `?code=` URL pairing.
+  - **`/admin` & `/classroom/[id]`**: Admin classroom manager and real-time live scoreboard view.
+- **GitHub Releases Auto-Update (v2.1)**
+  - Silently checks `yuvaranjan/Class-ScoreBoard` Releases on launch and offers one-tap **Download & Install** when a newer APK release is published.
 - **Smart Board Guardrails**
   - `250ms` tap debounce to prevent stray `+2` double-taps on 40-point IR touch panels.
   - `FLAG_NOT_FOCUSABLE` keeps touches outside the pill passing straight through to Chrome, Newline Whiteboard, or slides, and never blocks the soft keyboard.
-  - Two-tap `Reset` confirmation (`Reset` → `Confirm?` with a 3-second auto-disarm) to prevent accidental score wipes.
-  - Persistent `SharedPreferences` storage (`ScoreStore`) survives sleep or service restarts.
-  - Corner cycling (`Top-Right → Top-Left → Bottom-Left → Bottom-Right`) without drag gestures.
+  - Two-tap `Reset` confirmation (`Reset` → `Confirm?` with a 3-second auto-disarm).
 
 ---
 
@@ -23,13 +32,14 @@ A lightweight, offline-first floating scoreboard overlay for **Android 13+ inter
 
 | Current State | Gesture | Action |
 | --- | --- | --- |
-| **Active Pill** | Single tap Left half | Team A `+1` (`250ms` debounce) |
-| **Active Pill** | Single tap Right half | Team B `+1` (`250ms` debounce) |
+| **Active Pill** | Single tap Left half | Team A `+1` (`250ms` debounce) + cloud sync |
+| **Active Pill** | Single tap Right half | Team B `+1` (`250ms` debounce) + cloud sync |
 | **Active Pill** | Long press (either half) | Toggles **Action Menu** open/closed |
+| **Action Menu** | Swipe left/right on Subject Strip or tap `◀` / `▶` | Switches active subject and syncs to cloud |
 | **Action Menu** | Tap `-1 A` / `-1 B` | Subtracts 1 from respective team (floor `0`) |
 | **Action Menu** | Tap `Dot ●` | Collapses widget to **Translucent Dot** |
-| **Action Menu** | Tap `Reset` (twice) | Arms confirmation (`Confirm?`), second tap resets both scores to `0` |
-| **Action Menu** | Tap `Move` | Cycles anchor between all 4 screen corners |
+| **Action Menu** | Tap `Reset` (twice) | Arms confirmation (`Confirm?`), second tap resets active subject scores to `0` |
+| **Action Menu** | Tap `Move` | Enters **Drag Mode** — drag pill anywhere on screen and release to lock |
 | **Action Menu** | Tap `Close` | Stops the overlay foreground service |
 | **Action Menu** | Tap outside menu or tap pill | Closes menu back to **Active Pill** |
 | **Translucent Dot** | Single tap | Restores **Active Pill** |
@@ -42,24 +52,32 @@ A lightweight, offline-first floating scoreboard overlay for **Android 13+ inter
 Pre-built signed APKs are stored in [`releases/`](releases/).
 
 ### Option 1: USB Drive (Smart Board)
-1. Copy `releases/ClassScoreBoard-v1.0.apk` to a USB flash drive.
+1. Copy `releases/ClassScoreBoard-v2.1.apk` to a USB flash drive.
 2. Plug the USB drive into the smart board, open its File Manager, and tap the APK to install (allow **Install unknown apps** if prompted).
-3. Open **ClassScoreBoard**, grant **Display over other apps** and **Notifications**, enter team names, and tap **Start Scoreboard**.
+3. Open **ClassScoreBoard**, grant **Display over other apps** and **Notifications**, enter your classroom **Join Code** (or use offline mode), and tap **Start Scoreboard**.
 
 ### Option 2: ADB (Phone or Smart Board)
 ```powershell
-adb install -r releases/ClassScoreBoard-v1.0.apk
+adb install -r releases/ClassScoreBoard-v2.1.apk
 ```
 
 ---
 
-## Building from Source
+## Web Dashboard & PWA Companion Setup
+
+1. Follow [`supabase/SETUP.md`](supabase/SETUP.md) to run [`supabase/migrations/001_v2_schema.sql`](supabase/migrations/001_v2_schema.sql) and add your Admin user.
+2. **Test locally on Windows:** double-click [`web/start.bat`](web/start.bat) (or run `npm run dev` inside `web/`).
+3. **Deploy to Vercel:** import the repo with **Root Directory** set to `web`, **Production Branch** set to your active branch, and configure `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`.
+
+---
+
+## Building Android from Source
 
 Requires Android Studio / Android SDK (Compile SDK 37.1, Min SDK 33 / Android 13) and JDK 11+ (e.g. Android Studio's bundled JBR).
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-.\gradlew.bat :mobile:assembleRelease
+.\gradlew.bat :mobile:testDebugUnitTest :mobile:assembleRelease
 ```
 
 The signed release APK is output to `mobile/build/outputs/apk/release/mobile-release.apk`.
@@ -72,25 +90,34 @@ The signed release APK is output to `mobile/build/outputs/apk/release/mobile-rel
 ClassScoreBoard/
 ├── mobile/                                      # Primary Android 13+ app (phones & smart boards)
 │   └── src/main/
-│       ├── AndroidManifest.xml                  # Overlay, FGS specialUse, and notification permissions
+│       ├── AndroidManifest.xml                  # Permissions (Overlay, FGS, Internet, Install) & FileProvider
 │       ├── java/com/yuvaranjan/classscoreboard/
-│       │   ├── MainActivity.kt                  # Compose launcher & permission setup
-│       │   ├── ScoreOverlayService.kt           # WindowManager foreground service & gestures
-│       │   └── ScoreStore.kt                    # SharedPreferences persistence & Corner enum
+│       │   ├── MainActivity.kt                  # Compose launcher, Join Code pairing & auto-update UI
+│       │   ├── ScoreOverlayService.kt           # WindowManager overlay, drag mode, swipe & sync
+│       │   ├── ScoreStore.kt                    # SharedPreferences persistence, subjects & offline queue
+│       │   ├── Models.kt                        # SubjectScore, ClassroomSnapshot, PendingAction, SyncStatus
+│       │   ├── SupabaseSyncClient.kt            # OkHttp PostgREST RPC + Realtime Broadcast WebSocket
+│       │   ├── GitHubUpdateChecker.kt           # GitHub Releases API semver update checker
+│       │   └── ApkUpdater.kt                    # In-app APK downloader & FileProvider installer
 │       └── res/
-│           ├── drawable/                        # Rounded pill, ripples, menu, and collapsed dot
-│           └── layout/overlay_scoreboard.xml    # Root FrameLayout for Pill, Menu, and Dot
+│           ├── drawable/                        # Pill, drag-mode border, subject strip, sync dot & dot
+│           ├── layout/overlay_scoreboard.xml    # Root FrameLayout for Subject Bar, Pill, Menu & Dot
+│           └── xml/file_paths.xml               # FileProvider cache-path for APK updates
+├── web/                                         # Next.js App Router dashboard & installable PWA (Vercel)
+│   ├── public/                                  # manifest.json, sw.js (offline shell cache), icon.svg
+│   ├── src/app/
+│   │   ├── page.tsx                             # Landing page (/remote and /admin links)
+│   │   ├── remote/page.tsx                      # Installable PWA Phone Companion
+│   │   ├── admin/page.tsx                       # Admin Dashboard (classrooms, subjects, join codes)
+│   │   └── classroom/[id]/page.tsx              # Live Classroom Board
+│   └── start.bat                                # One-click Windows local dev launcher
+├── supabase/
+│   ├── migrations/001_v2_schema.sql             # Postgres tables, RLS policies, and atomic RPCs
+│   └── SETUP.md                                 # Supabase & Vercel setup guide
 ├── tv/                                          # Default Android TV module (reserved)
 ├── docs/
-│   └── ARCHITECTURE.md                          # Technical architecture & future sync notes
-├── releases/
-│   └── ClassScoreBoard-v1.0.apk                 # Signed sideload-ready APK
+│   └── ARCHITECTURE.md                          # Technical architecture & sync design
+├── releases/                                    # Signed sideload-ready APKs (v1.0, v2.0, v2.1)
+├── GEMINI.md                                    # Workspace rule enforcing documentation updates
 └── CHANGELOG.md                                 # Release history
 ```
-
----
-
-## Roadmap
-
-- Companion mobile remote / local Wi-Fi web controller for teachers to update scores from anywhere in the classroom.
-- Customizable team accent colors and optional timer/round counter.

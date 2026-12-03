@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-03
+
+### Added
+- **GitHub Releases Auto-Update (`GitHubUpdateChecker`, `ApkUpdater`)**:
+  - Silently checks `https://api.github.com/repos/yuvaranjan/Class-ScoreBoard/releases/latest` on app launch using OkHttp and compares semver tags against `BuildConfig.VERSION_NAME`.
+  - Streams `.apk` assets into `cacheDir/updates/` with live progress feedback and launches Android's package installer via `FileProvider` (`res/xml/file_paths.xml`) and `REQUEST_INSTALL_PACKAGES`.
+  - Added an **Update Available** card with release notes, progress bar, **Download & Install** button, and a **Check for Updates** footer in `MainActivity`.
+  - Added unit tests in `GitHubUpdateCheckerTest` for semver tag comparison.
+- **Release**:
+  - Bumped `:mobile` to `versionCode = 3`, `versionName = "2.1"` and published signed APK at `releases/ClassScoreBoard-v2.1.apk`.
+
+## [2.0.0] - 2026-12-03
+
+### Added
+- **Supabase Backend (`supabase/migrations/001_v2_schema.sql`, `supabase/SETUP.md`)**:
+  - Postgres schema (`admins`, `classrooms`, `subjects`, `score_events`) with strict RLS (admin-only direct table access) and join-code-gated `SECURITY DEFINER` RPCs (`pair_classroom`, `get_classroom_state`, `adjust_score`, `reset_subject_scores`, `set_active_subject`, `admin_create_classroom`, `admin_rotate_join_code`).
+- **Fast Cloud Sync & Offline Queue (`SupabaseSyncClient`, `Models.kt`)**:
+  - OkHttp-based PostgREST RPC + Phoenix Realtime Broadcast WebSocket client (`realtime:classroom:<id>`) for sub-100ms sync across smartboards, phone companions, and web dashboards, plus automatic offline delta queue flushing on reconnect.
+- **Multi-Subject Support & Swipeable Action Menu**:
+  - Added a compact subject + sync status indicator bar (`subjectPillBar`) above the floating pill and a swipeable subject strip (`◀` / `▶` or horizontal swipe) inside the long-press Action Menu (`overlay_scoreboard.xml`).
+- **Join Code Pairing (`MainActivity`)**:
+  - Added 6-character Join Code pairing, live sync status indicator, and subject selection chips with offline mode fallback.
+- **Next.js Web Dashboard & Installable PWA Companion (`web/`)**:
+  - **Phone Companion PWA (`/remote`)**: Installable offline-ready PWA (`manifest.json`, `sw.js`, `localStorage` queue) optimized for low-bandwidth Wi-Fi, with `?code=` QR/link pairing, swipeable subject switcher, `+1`/`-1`, and two-tap `Reset`.
+  - **Admin Dashboard (`/admin`)**: Supabase Auth login gated by `public.admins`, classroom creation, Join Code management (copy/rotate/remote link), and subject management.
+  - **Live Classroom View (`/classroom/[id]`)**: Real-time scoreboard and per-subject table.
+  - Added `web/start.bat` for one-click local testing.
+- **Release**:
+  - Bumped `:mobile` to `versionCode = 2`, `versionName = "2.0"` and built signed APK at `releases/ClassScoreBoard-v2.0.apk`.
+
+### Changed
+- **Draggable Move Mode (`ScoreOverlayService`, `ScoreStore`)**:
+  - Replaced fixed 4-corner rotation with free dragging (`Gravity.TOP | Gravity.START`) saved as normalized screen percentages (`posXPercent`, `posYPercent`). Tapping **Move** enters `DRAG_MODE` (`bg_pill_drag_mode.xml`), and the Action Menu automatically opens above the pill when positioned in the bottom half of the screen.
+
 ## [1.0.0] - 2026-12-03
 
 ### Added

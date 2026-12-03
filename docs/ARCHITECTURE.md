@@ -1,6 +1,6 @@
 # Architecture & Technical Notes
 
-This document describes the internal architecture of **ClassScoreBoard** (`:mobile` module) and the design decisions made for reliable operation on **Android 13 smart boards** and **Android 14/15/16 phones**.
+This document describes the internal architecture of **ClassScoreBoard** (`:mobile` Android app, `web/` Next.js PWA, and `supabase/` backend) for **Android 13 smart boards**, **Android 14–16 phones**, and **web browsers**.
 
 ---
 
@@ -10,11 +10,11 @@ While the launcher (`MainActivity`) uses Jetpack Compose + Material 3, the float
 
 - **Zero lifecycle boilerplate:** Compose inside `WindowManager` requires wiring custom `LifecycleOwner`, `ViewModelStoreOwner`, `SavedStateRegistryOwner`, and `Recomposer` loops.
 - **Minimal memory & fast startup:** Native `FrameLayout` + `LinearLayout` + `TextView` views attach in milliseconds and use negligible RAM during multi-hour lectures.
-- **Single root view:** `overlay_scoreboard.xml` holds `pillContainer`, `menuContainer`, and `collapsedDot` in one `FrameLayout`. Switching between States A, B, and C only toggles `View.VISIBLE` / `View.GONE` without adding/removing `WindowManager` views. `windowManager.updateViewLayout()` is only called when cycling corners (`Move`).
+- **Single root view:** `overlay_scoreboard.xml` holds `subjectPillBar`, `dragModeBanner`, `pillContainer`, `menuContainer`, and `collapsedDot` in one `FrameLayout`. Switching states only toggles `View.VISIBLE` / `View.GONE` without adding/removing `WindowManager` views.
 
 ---
 
-## 2. `WindowManager.LayoutParams` Configuration
+## 2. `WindowManager.LayoutParams` & Draggable Positioning
 
 ```kotlin
 WindowManager.LayoutParams(
@@ -23,12 +23,17 @@ WindowManager.LayoutParams(
     TYPE_APPLICATION_OVERLAY,
     FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_IN_SCREEN or FLAG_WATCH_OUTSIDE_TOUCH,
     PixelFormat.TRANSLUCENT
-)
+).apply {
+    gravity = Gravity.TOP or Gravity.START
+    x = startX
+    y = startY
+}
 ```
 
 - **`FLAG_NOT_FOCUSABLE`:** Ensures the overlay never steals input focus from Chrome, PDF readers, or whiteboard apps, and never blocks the soft keyboard.
 - **`FLAG_LAYOUT_IN_SCREEN`:** Places the overlay consistently relative to screen edges across devices.
-- **`FLAG_WATCH_OUTSIDE_TOUCH`:** Delivers `MotionEvent.ACTION_OUTSIDE` to `overlayRoot` so tapping anywhere outside the expanded Action Menu cleanly collapses it back to State A.
+- **`FLAG_WATCH_OUTSIDE_TOUCH`:** Delivers `MotionEvent.ACTION_OUTSIDE` to `overlayRoot` so tapping anywhere outside the expanded Action Menu (or Drag Mode) returns cleanly to `ACTIVE_PILL`.
+- **Normalized Drag Persistence:** Dragging updates `(x, y)` clamped to screen bounds and saves normalized `posXPercent` and `posYPercent` (`0f..1f`) in `ScoreStore`, surviving orientation or resolution changes. When opening `ACTION_MENU`, `arrangeMenuPosition()` stacks `menuContainer` above the pill if `y > screenHeight / 2`, or below otherwise.
 
 ---
 
@@ -48,17 +53,42 @@ WindowManager.LayoutParams(
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `score_a` | `Int` | `0` | Clamped to `>= 0` |
-| `score_b` | `Int` | `0` | Clamped to `>= 0` |
+| `join_code` | `String?` | `null` | 6-char paired classroom join code |
+| `classroom_id` | `String?` | `null` | Paired classroom UUID |
+| `classroom_name` | `String` | `"Offline Classroom"` | Paired classroom display name |
 | `team_a_name` | `String` | `"TEAM A"` | Blank input falls back to default |
 | `team_b_name` | `String` | `"TEAM B"` | Blank input falls back to default |
-| `corner_index` | `Int` | `0` | `0` Top-Right, `1` Top-Left, `2` Bottom-Left, `3` Bottom-Right |
+| `active_subject_id` | `String` | `"local-general"` | Currently selected subject UUID |
+| `subjects_json` | `String` | `[General 0-0]` | JSON array of `SubjectScore` items |
+| `pending_actions_json` | `String` | `[]` | Offline delta/reset/subject queue |
+| `pos_x_percent` | `Float` | `0.95f` | Normalized horizontal position (`0f..1f`) |
+| `pos_y_percent` | `Float` | `0.04f` | Normalized vertical position (`0f..1f`) |
 | `is_collapsed` | `Boolean` | `false` | Restores dot state if service restarts |
 
 ---
 
-## 5. Future Extension Points (Companion App / Web App)
+## 5. Supabase Fast-Sync Architecture (v2.0)
 
-To add a companion phone remote or local web controller in v2:
-1. Extract score mutations into a shared repository/bus observed by `ScoreOverlayService` (e.g., via `StateFlow` or local broadcast/binder).
-2. Host a lightweight local HTTP/WebSocket server (e.g., Ktor CIO or NanoHTTPD) inside a foreground service or bindable component, forwarding `+1`, `-1`, and `Reset` commands into `ScoreStore` and triggering `ScoreOverlayService.syncConfig(context)`.
+To achieve sub-100ms syncing across smartboards, phone companions, and web dashboards without race conditions:
+
+1. **0ms Optimistic UI:** Tapping `+1`, `-1`, `Reset`, or switching subjects updates local state and UI immediately.
+2. **Realtime Broadcast (`realtime:classroom:<classroom_id>`):** Both Android (`SupabaseSyncClient` over OkHttp WebSocket) and `web/` (`supabase-js` channel) broadcast lightweight `score_update` and `subject_change` frames directly over WebSockets.
+3. **Atomic Delta RPCs (`SECURITY DEFINER`):** Instead of sending absolute score overwrites, clients call `adjust_score(p_join_code, p_subject_id, p_team, p_delta, p_source)`, `reset_subject_scores(...)`, and `set_active_subject(...)`. Concurrent taps from smartboard + phone never overwrite each other.
+4. **Admin-Only RLS + Join-Code Gating:** Direct table access (`classrooms`, `subjects`, `score_events`) is restricted to authenticated users present in `public.admins` (`is_admin()`). Devices never receive direct table access and authenticate actions via `join_code` inside `SECURITY DEFINER` RPCs.
+5. **Offline-First Queue:** Failed RPC calls enqueue locally (`ScoreStore.pendingActions` on Android; `localStorage` on `/remote`) and flush sequentially on WebSocket reconnect before calling `get_classroom_state` to reconcile.
+
+---
+
+## 6. Web Dashboard & Low-Bandwidth PWA (`web/`)
+
+- **Next.js App Router + Tailwind CSS** deployed on Vercel (`Root Directory = web`):
+  - `/remote`: Installable PWA (`public/manifest.json` + `public/sw.js` cache-first static shell) with swipeable subject switcher, large `+1` tap zones, `-1`, two-tap `Reset`, and `?code=` pairing.
+  - `/admin`: Supabase Auth admin console to create classrooms, rotate Join Codes, and add/remove subjects.
+  - `/classroom/[id]`: Live classroom scoreboard and per-subject table.
+
+---
+
+## 7. GitHub Releases Auto-Updater (v2.1)
+
+- `GitHubUpdateChecker` queries `https://api.github.com/repos/yuvaranjan/Class-ScoreBoard/releases/latest` on launch, ignores drafts/prereleases, compares numeric semver segments against `BuildConfig.VERSION_NAME`, and finds the `.apk` release asset.
+- `ApkUpdater` streams the APK to `cacheDir/updates/ClassScoreBoard-update.apk` with progress reporting, verifies `packageManager.canRequestPackageInstalls()` (`REQUEST_INSTALL_PACKAGES`), and launches Android's package installer via `FileProvider` (`${applicationId}.fileprovider`, `res/xml/file_paths.xml`).
