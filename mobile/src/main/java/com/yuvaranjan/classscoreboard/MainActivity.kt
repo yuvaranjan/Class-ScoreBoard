@@ -42,9 +42,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +57,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yuvaranjan.classscoreboard.ui.theme.ClassScoreBoardTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -71,10 +72,11 @@ class MainActivity : ComponentActivity() {
             ClassScoreBoardTheme {
                 ScoreboardLauncherScreen(
                     store = store,
-                    onStartAndClose = { teamA, teamB, corner ->
-                        store.teamAName = teamA
-                        store.teamBName = teamB
-                        store.corner = corner
+                    onStartAndClose = { teamA, teamB ->
+                        if (!store.isPaired) {
+                            store.teamAName = teamA
+                            store.teamBName = teamB
+                        }
                         store.isCollapsed = false
                         ScoreOverlayService.start(this)
                         finish()
@@ -92,21 +94,37 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ScoreboardLauncherScreen(
     store: ScoreStore,
-    onStartAndClose: (String, String, Corner) -> Unit,
+    onStartAndClose: (String, String) -> Unit,
     onStopService: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val isServiceRunning by ScoreOverlayService.isRunning.collectAsState()
+    val syncStatus by SupabaseSyncClient.syncStatus.collectAsState()
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember { mutableStateOf(hasPostNotifications(context)) }
 
+    var isPaired by remember { mutableStateOf(store.isPaired) }
+    var joinCodeInput by remember { mutableStateOf(store.joinCode.orEmpty()) }
+    var classroomName by remember { mutableStateOf(store.classroomName) }
     var teamAName by remember { mutableStateOf(store.teamAName) }
     var teamBName by remember { mutableStateOf(store.teamBName) }
-    var selectedCorner by remember { mutableStateOf(store.corner) }
-    var scoreA by remember { mutableIntStateOf(store.scoreA) }
-    var scoreB by remember { mutableIntStateOf(store.scoreB) }
+    var subjects by remember { mutableStateOf(store.getSubjects()) }
+    var activeSubject by remember { mutableStateOf(store.activeSubject()) }
+
+    var isPairing by remember { mutableStateOf(false) }
+    var pairError by remember { mutableStateOf<String?>(null) }
+
+    fun refreshLocalState() {
+        isPaired = store.isPaired
+        classroomName = store.classroomName
+        teamAName = store.teamAName
+        teamBName = store.teamBName
+        subjects = store.getSubjects()
+        activeSubject = store.activeSubject()
+    }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -119,9 +137,7 @@ private fun ScoreboardLauncherScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
                 hasNotificationPermission = hasPostNotifications(context)
-                scoreA = store.scoreA
-                scoreB = store.scoreB
-                selectedCorner = store.corner
+                refreshLocalState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -138,12 +154,12 @@ private fun ScoreboardLauncherScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                text = "ClassScoreBoard",
+                text = "ClassScoreBoard v2",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Floating classroom scoreboard for interactive smart boards and phones.",
+                text = "Cloud-synced floating classroom scoreboard for smart boards and phones.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -189,59 +205,199 @@ private fun ScoreboardLauncherScreen(
                 }
             }
 
-            // Team Setup Card
+            // Classroom Pairing Card
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        text = "Teams & Position",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        OutlinedTextField(
-                            value = teamAName,
-                            onValueChange = { teamAName = it },
-                            label = { Text("Team A (Blue)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
+                        Text(
+                            text = if (isPaired) "Paired Classroom" else "Pair with Join Code",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
                         )
-                        OutlinedTextField(
-                            value = teamBName,
-                            onValueChange = { teamBName = it },
-                            label = { Text("Team B (Crimson)") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
+                        if (isPaired) {
+                            Text(
+                                text = syncStatus.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (syncStatus == SyncStatus.LIVE) Color(0xFF15803D) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
 
-                    Text(
-                        text = "Default Screen Corner",
-                        style = MaterialTheme.typography.labelLarge
-                    )
+                    if (!isPaired) {
+                        Text(
+                            text = "Enter the 6-character Join Code created by your admin in the online dashboard.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = joinCodeInput,
+                            onValueChange = {
+                                joinCodeInput = it.uppercase().take(8)
+                                pairError = null
+                            },
+                            label = { Text("Join Code (e.g. K7M4P2)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
 
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        if (pairError != null) {
+                            Text(
+                                text = pairError!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                if (joinCodeInput.isBlank()) {
+                                    pairError = "Please enter a join code."
+                                    return@Button
+                                }
+                                isPairing = true
+                                pairError = null
+                                scope.launch {
+                                    val result = SupabaseSyncClient.pairClassroom(joinCodeInput)
+                                    isPairing = false
+                                    result.onSuccess { snapshot ->
+                                        store.applyClassroomSnapshot(snapshot)
+                                        refreshLocalState()
+                                        ScoreOverlayService.syncConfig(context)
+                                    }.onFailure { err ->
+                                        pairError = err.message ?: "Could not pair classroom."
+                                    }
+                                }
+                            },
+                            enabled = !isPairing,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isPairing) "Pairing..." else "Pair Classroom")
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = classroomName,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "Join Code: ${store.joinCode}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Row {
+                                TextButton(
+                                    onClick = {
+                                        val code = store.joinCode ?: return@TextButton
+                                        isPairing = true
+                                        scope.launch {
+                                            SupabaseSyncClient.fetchClassroomState(code).onSuccess {
+                                                store.applyClassroomSnapshot(it)
+                                                refreshLocalState()
+                                                ScoreOverlayService.syncConfig(context)
+                                            }
+                                            isPairing = false
+                                        }
+                                    },
+                                    enabled = !isPairing
+                                ) {
+                                    Text(if (isPairing) "..." else "Refresh")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        store.clearPairing()
+                                        SupabaseSyncClient.disconnectRealtime()
+                                        joinCodeInput = ""
+                                        refreshLocalState()
+                                        ScoreOverlayService.syncConfig(context)
+                                    }
+                                ) {
+                                    Text("Unpair", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = "Subjects (${subjects.size})",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            subjects.forEach { subj ->
+                                FilterChip(
+                                    selected = subj.id == activeSubject.id,
+                                    onClick = {
+                                        store.selectSubject(subj.id)
+                                        refreshLocalState()
+                                        ScoreOverlayService.syncConfig(context)
+                                        val code = store.joinCode
+                                        if (code != null) {
+                                            scope.launch {
+                                                SupabaseSyncClient.setActiveSubject(code, subj.id)
+                                            }
+                                        }
+                                    },
+                                    label = { Text("${subj.name} (${subj.scoreA}-${subj.scoreB})") }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Offline Team Names fallback when not paired
+            if (!isPaired) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Corner.entries.forEach { corner ->
-                            FilterChip(
-                                selected = selectedCorner == corner,
-                                onClick = { selectedCorner = corner },
-                                label = { Text(corner.label) }
+                        Text(
+                            text = "Offline Mode Teams",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = teamAName,
+                                onValueChange = { teamAName = it },
+                                label = { Text("Team A (Blue)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = teamBName,
+                                onValueChange = { teamBName = it },
+                                label = { Text("Team B (Crimson)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
                 }
             }
 
-            // Saved Score Summary
+            // Active Subject Score Summary
             Card(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
@@ -252,39 +408,50 @@ private fun ScoreboardLauncherScreen(
                 ) {
                     Column {
                         Text(
-                            text = "Saved Score",
+                            text = "Active Subject: ${activeSubject.name}",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            ScoreBadge(score = scoreA, color = Color(0xFF1E40AF))
+                            ScoreBadge(score = activeSubject.scoreA, color = Color(0xFF1E40AF))
                             Text(
                                 text = "  vs  ",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
-                            ScoreBadge(score = scoreB, color = Color(0xFFB91C1C))
+                            ScoreBadge(score = activeSubject.scoreB, color = Color(0xFFB91C1C))
                         }
                     }
 
                     TextButton(
                         onClick = {
-                            store.resetScores()
-                            scoreA = 0
-                            scoreB = 0
+                            val reset = store.resetActiveScores()
+                            refreshLocalState()
                             ScoreOverlayService.syncConfig(context)
+                            val code = store.joinCode
+                            if (isPaired && code != null) {
+                                scope.launch {
+                                    SupabaseSyncClient.resetSubjectScores(code, reset.id)
+                                }
+                            }
                         }
                     ) {
-                        Text("Reset Scores")
+                        Text("Reset Subject")
                     }
                 }
             }
 
+            Text(
+                text = "Tip: Long-press the floating pill to swipe between subjects or tap Move to drag it anywhere on screen.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             // Primary Controls
             Button(
                 onClick = {
-                    onStartAndClose(teamAName, teamBName, selectedCorner)
+                    onStartAndClose(teamAName, teamBName)
                 },
                 enabled = hasOverlayPermission,
                 modifier = Modifier

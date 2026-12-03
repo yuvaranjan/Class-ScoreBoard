@@ -12,7 +12,57 @@
         android:layout_height="wrap_content"
         android:clipChildren="false"
         android:clipToPadding="false"
+        android:gravity="center_horizontal"
         android:orientation="vertical">
+
+        <!-- Compact Subject + Sync Indicator Bar above Pill -->
+        <LinearLayout
+            android:id="@+id/subjectPillBar"
+            android:layout_width="wrap_content"
+            android:layout_height="24dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/bg_subject_badge"
+            android:elevation="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp">
+
+            <View
+                android:id="@+id/syncStatusDot"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_sync_dot" />
+
+            <TextView
+                android:id="@+id/tvActiveSubjectBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:letterSpacing="0.05"
+                android:maxLines="1"
+                android:maxWidth="220dp"
+                android:text="GENERAL"
+                android:textAllCaps="true"
+                android:textColor="#E2E8F0"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Drag Mode Banner -->
+        <TextView
+            android:id="@+id/dragModeBanner"
+            android:layout_width="280dp"
+            android:layout_height="28dp"
+            android:layout_marginBottom="4dp"
+            android:background="@drawable/bg_subject_badge"
+            android:elevation="8dp"
+            android:gravity="center"
+            android:text="Drag pill anywhere • Release to lock"
+            android:textColor="#FBBF24"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
 
         <!-- State A: Active Split Pill (280dp x 76dp) -->
         <LinearLayout
@@ -140,7 +190,7 @@
             </FrameLayout>
         </LinearLayout>
 
-        <!-- State B: Action Menu Drawer (shown below pill at top corners, above at bottom corners) -->
+        <!-- State B: Action Menu Drawer (shown below pill in top half, above in bottom half) -->
         <LinearLayout
             android:id="@+id/menuContainer"
             android:layout_width="280dp"
@@ -151,6 +201,61 @@
             android:orientation="vertical"
             android:padding="8dp"
             android:visibility="gone">
+
+            <!-- Swipeable Subject Strip -->
+            <LinearLayout
+                android:id="@+id/subjectSwipeRow"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginBottom="6dp"
+                android:background="@drawable/bg_subject_strip"
+                android:clickable="true"
+                android:focusable="false"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingHorizontal="4dp">
+
+                <TextView
+                    android:id="@+id/btnPrevSubject"
+                    android:layout_width="38dp"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_menu_button"
+                    android:clickable="true"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:text="◀"
+                    android:textColor="#E2E8F0"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvMenuSubject"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:gravity="center"
+                    android:maxLines="1"
+                    android:paddingHorizontal="8dp"
+                    android:text="GENERAL (1/1)"
+                    android:textAllCaps="true"
+                    android:textColor="#F8FAFC"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnNextSubject"
+                    android:layout_width="38dp"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/bg_menu_button"
+                    android:clickable="true"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:text="▶"
+                    android:textColor="#E2E8F0"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"

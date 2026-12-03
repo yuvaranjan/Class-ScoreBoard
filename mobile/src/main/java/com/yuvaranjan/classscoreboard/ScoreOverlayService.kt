@@ -9,6 +9,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -17,6 +19,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -26,10 +29,16 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Persistent foreground service that renders the floating classroom scoreboard
@@ -40,6 +49,7 @@ class ScoreOverlayService : Service() {
     private enum class OverlayState {
         ACTIVE_PILL,
         ACTION_MENU,
+        DRAG_MODE,
         COLLAPSED_DOT
     }
 
@@ -49,6 +59,10 @@ class ScoreOverlayService : Service() {
 
     private lateinit var overlayRoot: View
     private lateinit var overlayStack: LinearLayout
+    private lateinit var subjectPillBar: LinearLayout
+    private lateinit var syncStatusDot: View
+    private lateinit var tvActiveSubjectBadge: TextView
+    private lateinit var dragModeBanner: TextView
     private lateinit var pillContainer: LinearLayout
     private lateinit var menuContainer: LinearLayout
     private lateinit var collapsedDot: ImageView
@@ -62,6 +76,11 @@ class ScoreOverlayService : Service() {
     private lateinit var tvFlashA: TextView
     private lateinit var tvFlashB: TextView
 
+    private lateinit var subjectSwipeRow: LinearLayout
+    private lateinit var btnPrevSubject: TextView
+    private lateinit var tvMenuSubject: TextView
+    private lateinit var btnNextSubject: TextView
+
     private lateinit var btnMinusA: TextView
     private lateinit var btnMinusB: TextView
     private lateinit var btnCollapse: TextView
@@ -70,10 +89,18 @@ class ScoreOverlayService : Service() {
     private lateinit var btnClose: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     private var currentState = OverlayState.ACTIVE_PILL
     private var lastTapTimeMs = 0L
     private var resetArmed = false
     private var overlayAttached = false
+
+    // Drag tracking
+    private var dragStartRawX = 0f
+    private var dragStartRawY = 0f
+    private var dragStartWinX = 0
+    private var dragStartWinY = 0
 
     private val disarmResetRunnable = Runnable { disarmReset() }
 
@@ -93,6 +120,8 @@ class ScoreOverlayService : Service() {
         }
 
         attachOverlay()
+        observeSync()
+        connectIfPaired()
         _isRunning.value = true
     }
 
@@ -105,6 +134,7 @@ class ScoreOverlayService : Service() {
             ACTION_SYNC_CONFIG, ACTION_START, null -> {
                 if (overlayAttached) {
                     syncFromStore()
+                    connectIfPaired()
                 }
             }
         }
@@ -113,6 +143,8 @@ class ScoreOverlayService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        serviceScope.cancel()
+        SupabaseSyncClient.disconnectRealtime()
         if (overlayAttached) {
             runCatching { windowManager.removeView(overlayRoot) }
             overlayAttached = false
@@ -171,7 +203,7 @@ class ScoreOverlayService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.bg_collapsed_dot)
             .setContentTitle("ClassScoreBoard Active")
-            .setContentText("Tap pill to score • Long-press for menu")
+            .setContentText("Tap pill to score • Long-press for subjects & move")
             .setOngoing(true)
             .setContentIntent(openPendingIntent)
             .addAction(0, "Stop", stopPendingIntent)
@@ -183,6 +215,10 @@ class ScoreOverlayService : Service() {
         overlayRoot = LayoutInflater.from(this).inflate(R.layout.overlay_scoreboard, null)
 
         overlayStack = overlayRoot.findViewById(R.id.overlayStack)
+        subjectPillBar = overlayRoot.findViewById(R.id.subjectPillBar)
+        syncStatusDot = overlayRoot.findViewById(R.id.syncStatusDot)
+        tvActiveSubjectBadge = overlayRoot.findViewById(R.id.tvActiveSubjectBadge)
+        dragModeBanner = overlayRoot.findViewById(R.id.dragModeBanner)
         pillContainer = overlayRoot.findViewById(R.id.pillContainer)
         menuContainer = overlayRoot.findViewById(R.id.menuContainer)
         collapsedDot = overlayRoot.findViewById(R.id.collapsedDot)
@@ -196,6 +232,11 @@ class ScoreOverlayService : Service() {
         tvFlashA = overlayRoot.findViewById(R.id.tvFlashA)
         tvFlashB = overlayRoot.findViewById(R.id.tvFlashB)
 
+        subjectSwipeRow = overlayRoot.findViewById(R.id.subjectSwipeRow)
+        btnPrevSubject = overlayRoot.findViewById(R.id.btnPrevSubject)
+        tvMenuSubject = overlayRoot.findViewById(R.id.tvMenuSubject)
+        btnNextSubject = overlayRoot.findViewById(R.id.btnNextSubject)
+
         btnMinusA = overlayRoot.findViewById(R.id.btnMinusA)
         btnMinusB = overlayRoot.findViewById(R.id.btnMinusB)
         btnCollapse = overlayRoot.findViewById(R.id.btnCollapse)
@@ -203,7 +244,7 @@ class ScoreOverlayService : Service() {
         btnMove = overlayRoot.findViewById(R.id.btnMove)
         btnClose = overlayRoot.findViewById(R.id.btnClose)
 
-        val marginPx = dpToPx(16)
+        val (startX, startY) = computeWindowPositionFromPercent(store.posXPercent, store.posYPercent)
         layoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -213,15 +254,17 @@ class ScoreOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = store.corner.gravity
-            x = marginPx
-            y = marginPx
+            gravity = Gravity.TOP or Gravity.START
+            x = startX
+            y = startY
         }
 
-        // Dismiss Action Menu when tapping outside the overlay
+        // Dismiss Action Menu or lock Drag Mode when tapping outside the overlay
         overlayRoot.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_OUTSIDE && currentState == OverlayState.ACTION_MENU) {
-                setOverlayState(OverlayState.ACTIVE_PILL)
+            if (event.action == MotionEvent.ACTION_OUTSIDE) {
+                if (currentState == OverlayState.ACTION_MENU || currentState == OverlayState.DRAG_MODE) {
+                    setOverlayState(OverlayState.ACTIVE_PILL)
+                }
             }
             false
         }
@@ -233,8 +276,42 @@ class ScoreOverlayService : Service() {
         overlayAttached = true
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun wireInteractions() {
+        val dragTouchListener = View.OnTouchListener { _, event ->
+            if (currentState != OverlayState.DRAG_MODE) return@OnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartRawX = event.rawX
+                    dragStartRawY = event.rawY
+                    dragStartWinX = layoutParams.x
+                    dragStartWinY = layoutParams.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - dragStartRawX).toInt()
+                    val dy = (event.rawY - dragStartRawY).toInt()
+                    val (clampedX, clampedY) = clampWindowPosition(dragStartWinX + dx, dragStartWinY + dy)
+                    layoutParams.x = clampedX
+                    layoutParams.y = clampedY
+                    if (overlayAttached) {
+                        windowManager.updateViewLayout(overlayRoot, layoutParams)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    saveNormalizedPosition()
+                    setOverlayState(OverlayState.ACTIVE_PILL)
+                    true
+                }
+                else -> true
+            }
+        }
+        teamAContainer.setOnTouchListener(dragTouchListener)
+        teamBContainer.setOnTouchListener(dragTouchListener)
+
         teamAContainer.setOnClickListener {
+            if (currentState == OverlayState.DRAG_MODE) return@setOnClickListener
             if (currentState == OverlayState.ACTION_MENU) {
                 setOverlayState(OverlayState.ACTIVE_PILL)
                 return@setOnClickListener
@@ -242,11 +319,13 @@ class ScoreOverlayService : Service() {
             if (!passTapDebounce()) return@setOnClickListener
 
             val updated = store.incrementA()
-            tvScoreA.text = formatScore(updated)
+            tvScoreA.text = formatScore(updated.scoreA)
             playTapFeedback(teamAContainer, tvFlashA)
+            syncScoreDeltaToCloud(updated, team = "A", delta = 1)
         }
 
         teamBContainer.setOnClickListener {
+            if (currentState == OverlayState.DRAG_MODE) return@setOnClickListener
             if (currentState == OverlayState.ACTION_MENU) {
                 setOverlayState(OverlayState.ACTIVE_PILL)
                 return@setOnClickListener
@@ -254,11 +333,13 @@ class ScoreOverlayService : Service() {
             if (!passTapDebounce()) return@setOnClickListener
 
             val updated = store.incrementB()
-            tvScoreB.text = formatScore(updated)
+            tvScoreB.text = formatScore(updated.scoreB)
             playTapFeedback(teamBContainer, tvFlashB)
+            syncScoreDeltaToCloud(updated, team = "B", delta = 1)
         }
 
         val toggleMenuListener = View.OnLongClickListener {
+            if (currentState == OverlayState.DRAG_MODE) return@OnLongClickListener true
             val next = if (currentState == OverlayState.ACTION_MENU) {
                 OverlayState.ACTIVE_PILL
             } else {
@@ -270,12 +351,41 @@ class ScoreOverlayService : Service() {
         teamAContainer.setOnLongClickListener(toggleMenuListener)
         teamBContainer.setOnLongClickListener(toggleMenuListener)
 
+        // Swipeable Subject Strip inside Action Menu
+        var swipeStartX = 0f
+        var swipeStartY = 0f
+        subjectSwipeRow.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    swipeStartX = event.x
+                    swipeStartY = event.y
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = event.x - swipeStartX
+                    val dy = event.y - swipeStartY
+                    val threshold = dpToPx(36).toFloat()
+                    if (abs(dx) > threshold && abs(dx) > abs(dy)) {
+                        if (dx < 0) switchSubject(1) else switchSubject(-1)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        btnPrevSubject.setOnClickListener { switchSubject(-1) }
+        btnNextSubject.setOnClickListener { switchSubject(1) }
+
         btnMinusA.setOnClickListener {
-            tvScoreA.text = formatScore(store.decrementA())
+            val updated = store.decrementA()
+            tvScoreA.text = formatScore(updated.scoreA)
+            syncScoreDeltaToCloud(updated, team = "A", delta = -1)
         }
 
         btnMinusB.setOnClickListener {
-            tvScoreB.text = formatScore(store.decrementB())
+            val updated = store.decrementB()
+            tvScoreB.text = formatScore(updated.scoreB)
+            syncScoreDeltaToCloud(updated, team = "B", delta = -1)
         }
 
         btnCollapse.setOnClickListener {
@@ -287,19 +397,16 @@ class ScoreOverlayService : Service() {
             if (!resetArmed) {
                 armReset()
             } else {
-                store.resetScores()
+                val updated = store.resetActiveScores()
                 tvScoreA.text = formatScore(0)
                 tvScoreB.text = formatScore(0)
                 disarmReset()
+                syncResetToCloud(updated)
             }
         }
 
         btnMove.setOnClickListener {
-            val nextCorner = store.cycleCorner()
-            applyCornerLayout(nextCorner)
-            if (overlayAttached) {
-                windowManager.updateViewLayout(overlayRoot, layoutParams)
-            }
+            setOverlayState(OverlayState.DRAG_MODE)
         }
 
         btnClose.setOnClickListener {
@@ -318,23 +425,172 @@ class ScoreOverlayService : Service() {
         }
     }
 
-    private fun syncFromStore() {
+    private fun switchSubject(offset: Int) {
+        val next = store.switchSubjectByOffset(offset) ?: return
+        renderActiveSubject()
+        val joinCode = store.joinCode
+        if (!store.isPaired || joinCode == null) return
+
+        SupabaseSyncClient.broadcastSubjectChange(next.id)
+        serviceScope.launch {
+            val res = SupabaseSyncClient.setActiveSubject(joinCode, next.id)
+            if (res.isFailure) {
+                store.enqueuePendingAction(subjectId = next.id, type = "SET_SUBJECT")
+            }
+        }
+    }
+
+    private fun syncScoreDeltaToCloud(updated: SubjectScore, team: String, delta: Int) {
+        val joinCode = store.joinCode
+        if (!store.isPaired || joinCode == null) return
+
+        SupabaseSyncClient.broadcastScoreUpdate(updated.id, updated.scoreA, updated.scoreB)
+        serviceScope.launch {
+            val res = SupabaseSyncClient.adjustScore(joinCode, updated.id, team, delta)
+            res.onSuccess { (serverA, serverB) ->
+                store.applyRemoteScore(updated.id, serverA, serverB)
+                if (store.activeSubject().id == updated.id) {
+                    tvScoreA.text = formatScore(serverA)
+                    tvScoreB.text = formatScore(serverB)
+                }
+            }.onFailure {
+                store.enqueuePendingAction(
+                    subjectId = updated.id,
+                    type = "ADJUST",
+                    team = team,
+                    delta = delta
+                )
+            }
+        }
+    }
+
+    private fun syncResetToCloud(updated: SubjectScore) {
+        val joinCode = store.joinCode
+        if (!store.isPaired || joinCode == null) return
+
+        SupabaseSyncClient.broadcastScoreUpdate(updated.id, 0, 0)
+        serviceScope.launch {
+            val res = SupabaseSyncClient.resetSubjectScores(joinCode, updated.id)
+            if (res.isFailure) {
+                store.enqueuePendingAction(subjectId = updated.id, type = "RESET")
+            }
+        }
+    }
+
+    private fun observeSync() {
+        serviceScope.launch {
+            SupabaseSyncClient.syncStatus.collect { status ->
+                updateSyncDot(status)
+            }
+        }
+        serviceScope.launch {
+            SupabaseSyncClient.events.collect { event ->
+                when (event) {
+                    is RemoteEvent.ScoreUpdate -> {
+                        store.applyRemoteScore(event.subjectId, event.scoreA, event.scoreB)
+                        if (store.activeSubject().id == event.subjectId) {
+                            tvScoreA.text = formatScore(event.scoreA)
+                            tvScoreB.text = formatScore(event.scoreB)
+                        }
+                    }
+                    is RemoteEvent.SubjectChange -> {
+                        if (store.selectSubject(event.subjectId) != null) {
+                            renderActiveSubject()
+                        } else {
+                            reconcileWithServer()
+                        }
+                    }
+                    is RemoteEvent.ClassroomRefresh -> {
+                        reconcileWithServer()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun connectIfPaired() {
+        val classroomId = store.classroomId
+        if (store.isPaired && classroomId != null) {
+            SupabaseSyncClient.connectRealtime(classroomId)
+        } else {
+            SupabaseSyncClient.disconnectRealtime()
+            updateSyncDot(SyncStatus.OFFLINE)
+        }
+    }
+
+    private fun reconcileWithServer() {
+        val joinCode = store.joinCode ?: return
+        serviceScope.launch {
+            // Flush offline delta queue first
+            val pending = store.getPendingActions()
+            for (action in pending) {
+                val ok = when (action.type) {
+                    "ADJUST" -> SupabaseSyncClient.adjustScore(
+                        joinCode, action.subjectId, action.team, action.delta
+                    ).isSuccess
+                    "RESET" -> SupabaseSyncClient.resetSubjectScores(
+                        joinCode, action.subjectId
+                    ).isSuccess
+                    "SET_SUBJECT" -> SupabaseSyncClient.setActiveSubject(
+                        joinCode, action.subjectId
+                    ).isSuccess
+                    else -> true
+                }
+                if (ok) {
+                    store.removePendingAction(action.id)
+                } else {
+                    break
+                }
+            }
+
+            SupabaseSyncClient.fetchClassroomState(joinCode).onSuccess { snapshot ->
+                store.applyClassroomSnapshot(snapshot)
+                syncFromStore(preserveState = true)
+            }
+        }
+    }
+
+    private fun updateSyncDot(status: SyncStatus) {
+        val colorHex = when {
+            !store.isPaired -> "#64748B"
+            status == SyncStatus.LIVE -> "#22C55E"
+            status == SyncStatus.CONNECTING || status == SyncStatus.SYNCING -> "#FBBF24"
+            else -> "#EF4444"
+        }
+        syncStatusDot.backgroundTintList = ColorStateList.valueOf(Color.parseColor(colorHex))
+    }
+
+    private fun syncFromStore(preserveState: Boolean = false) {
         tvTeamALabel.text = store.teamAName
         tvTeamBLabel.text = store.teamBName
-        tvScoreA.text = formatScore(store.scoreA)
-        tvScoreB.text = formatScore(store.scoreB)
+        renderActiveSubject()
 
-        applyCornerLayout(store.corner)
+        val (x, y) = computeWindowPositionFromPercent(store.posXPercent, store.posYPercent)
+        layoutParams.x = x
+        layoutParams.y = y
         if (overlayAttached) {
             windowManager.updateViewLayout(overlayRoot, layoutParams)
         }
 
-        val targetState = if (store.isCollapsed) {
-            OverlayState.COLLAPSED_DOT
-        } else {
-            OverlayState.ACTIVE_PILL
+        if (!preserveState) {
+            val targetState = if (store.isCollapsed) {
+                OverlayState.COLLAPSED_DOT
+            } else {
+                OverlayState.ACTIVE_PILL
+            }
+            setOverlayState(targetState)
         }
-        setOverlayState(targetState)
+    }
+
+    private fun renderActiveSubject() {
+        val subjects = store.getSubjects()
+        val active = store.activeSubject()
+        val index = store.activeSubjectIndex() + 1
+
+        tvActiveSubjectBadge.text = active.name.uppercase(Locale.US)
+        tvMenuSubject.text = "${active.name.uppercase(Locale.US)} ($index/${subjects.size})"
+        tvScoreA.text = formatScore(active.scoreA)
+        tvScoreB.text = formatScore(active.scoreB)
     }
 
     private fun setOverlayState(state: OverlayState) {
@@ -343,35 +599,54 @@ class ScoreOverlayService : Service() {
             disarmReset()
         }
 
+        if (state == OverlayState.ACTION_MENU) {
+            arrangeMenuPosition()
+        }
+
         when (state) {
             OverlayState.ACTIVE_PILL -> {
                 overlayStack.visibility = View.VISIBLE
+                subjectPillBar.visibility = View.VISIBLE
+                dragModeBanner.visibility = View.GONE
+                pillContainer.setBackgroundResource(R.drawable.bg_pill_container)
                 menuContainer.visibility = View.GONE
                 collapsedDot.visibility = View.GONE
             }
             OverlayState.ACTION_MENU -> {
                 overlayStack.visibility = View.VISIBLE
+                subjectPillBar.visibility = View.VISIBLE
+                dragModeBanner.visibility = View.GONE
+                pillContainer.setBackgroundResource(R.drawable.bg_pill_container)
                 menuContainer.visibility = View.VISIBLE
+                collapsedDot.visibility = View.GONE
+            }
+            OverlayState.DRAG_MODE -> {
+                overlayStack.visibility = View.VISIBLE
+                subjectPillBar.visibility = View.GONE
+                dragModeBanner.visibility = View.VISIBLE
+                pillContainer.setBackgroundResource(R.drawable.bg_pill_drag_mode)
+                menuContainer.visibility = View.GONE
                 collapsedDot.visibility = View.GONE
             }
             OverlayState.COLLAPSED_DOT -> {
                 overlayStack.visibility = View.GONE
                 menuContainer.visibility = View.GONE
+                dragModeBanner.visibility = View.GONE
                 collapsedDot.visibility = View.VISIBLE
             }
         }
     }
 
-    private fun applyCornerLayout(corner: Corner) {
-        layoutParams.gravity = corner.gravity
+    private fun arrangeMenuPosition() {
+        val screenHeight = resources.displayMetrics.heightPixels
+        val isBottomHalf = layoutParams.y > screenHeight / 2
         val spacingPx = dpToPx(8)
 
-        // Position menu above the pill when anchored to a bottom corner, below otherwise.
         overlayStack.removeAllViews()
         val menuLp = (menuContainer.layoutParams as LinearLayout.LayoutParams).apply {
             width = dpToPx(280)
             height = ViewGroup.LayoutParams.WRAP_CONTENT
-            if (corner.isBottom) {
+            if (isBottomHalf) {
                 topMargin = 0
                 bottomMargin = spacingPx
             } else {
@@ -381,13 +656,53 @@ class ScoreOverlayService : Service() {
         }
         menuContainer.layoutParams = menuLp
 
-        if (corner.isBottom) {
+        if (isBottomHalf) {
             overlayStack.addView(menuContainer)
+            overlayStack.addView(subjectPillBar)
+            overlayStack.addView(dragModeBanner)
             overlayStack.addView(pillContainer)
         } else {
+            overlayStack.addView(subjectPillBar)
+            overlayStack.addView(dragModeBanner)
             overlayStack.addView(pillContainer)
             overlayStack.addView(menuContainer)
         }
+    }
+
+    private fun computeWindowPositionFromPercent(xPct: Float, yPct: Float): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        val margin = dpToPx(12)
+        val viewW = if (::overlayRoot.isInitialized && overlayRoot.width > 0) overlayRoot.width else dpToPx(280)
+        val viewH = if (::overlayRoot.isInitialized && overlayRoot.height > 0) overlayRoot.height else dpToPx(110)
+
+        val maxX = (dm.widthPixels - viewW - margin).coerceAtLeast(margin)
+        val maxY = (dm.heightPixels - viewH - margin).coerceAtLeast(margin)
+
+        val x = (margin + xPct * (maxX - margin)).toInt().coerceIn(margin, maxX)
+        val y = (margin + yPct * (maxY - margin)).toInt().coerceIn(margin, maxY)
+        return x to y
+    }
+
+    private fun clampWindowPosition(rawX: Int, rawY: Int): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        val margin = dpToPx(8)
+        val viewW = overlayRoot.width.takeIf { it > 0 } ?: dpToPx(280)
+        val viewH = overlayRoot.height.takeIf { it > 0 } ?: dpToPx(110)
+        val maxX = (dm.widthPixels - viewW - margin).coerceAtLeast(margin)
+        val maxY = (dm.heightPixels - viewH - margin).coerceAtLeast(margin)
+        return rawX.coerceIn(margin, maxX) to rawY.coerceIn(margin, maxY)
+    }
+
+    private fun saveNormalizedPosition() {
+        val dm = resources.displayMetrics
+        val margin = dpToPx(12)
+        val viewW = overlayRoot.width.takeIf { it > 0 } ?: dpToPx(280)
+        val viewH = overlayRoot.height.takeIf { it > 0 } ?: dpToPx(110)
+        val spanX = (dm.widthPixels - viewW - margin * 2).coerceAtLeast(1)
+        val spanY = (dm.heightPixels - viewH - margin * 2).coerceAtLeast(1)
+
+        store.posXPercent = ((layoutParams.x - margin).toFloat() / spanX).coerceIn(0f, 1f)
+        store.posYPercent = ((layoutParams.y - margin).toFloat() / spanY).coerceIn(0f, 1f)
     }
 
     private fun passTapDebounce(): Boolean {
