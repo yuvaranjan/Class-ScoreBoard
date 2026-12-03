@@ -1,4 +1,4 @@
-const CACHE_NAME = "classscoreboard-v2-shell";
+const CACHE_NAME = "classscoreboard-v2.2-shell";
 const SHELL_URLS = ["/remote", "/", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -39,7 +39,39 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first with cache fallback for HTML/app routes
+  // Stale-while-revalidate for /remote (instant cold launch on 1-bar 4G)
+  if (request.mode === "navigate" && url.pathname.startsWith("/remote")) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = (await cache.match(request)) || (await cache.match("/remote"));
+        const networkPromise = fetch(request)
+          .then((res) => {
+            if (res && res.ok) {
+              cache.put(request, res.clone());
+              cache.put("/remote", res.clone());
+            }
+            return res;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(networkPromise);
+          return cached;
+        }
+
+        // First-ever launch: race network against a 2s timeout before falling back
+        const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), 2000));
+        const raceWinner = await Promise.race([networkPromise, timeoutPromise]);
+        if (raceWinner) return raceWinner;
+
+        const fallback = await networkPromise;
+        return fallback || Response.error();
+      })
+    );
+    return;
+  }
+
+  // Network-first with cache fallback for other HTML/app routes
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request)

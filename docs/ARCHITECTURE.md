@@ -34,6 +34,7 @@ WindowManager.LayoutParams(
 - **`FLAG_LAYOUT_IN_SCREEN`:** Places the overlay consistently relative to screen edges across devices.
 - **`FLAG_WATCH_OUTSIDE_TOUCH`:** Delivers `MotionEvent.ACTION_OUTSIDE` to `overlayRoot` so tapping anywhere outside the expanded Action Menu (or Drag Mode) returns cleanly to `ACTIVE_PILL`.
 - **Normalized Drag Persistence:** Dragging updates `(x, y)` clamped to screen bounds and saves normalized `posXPercent` and `posYPercent` (`0f..1f`) in `ScoreStore`, surviving orientation or resolution changes. When opening `ACTION_MENU`, `arrangeMenuPosition()` stacks `menuContainer` above the pill if `y > screenHeight / 2`, or below otherwise.
+- **Directly Draggable Minimized Dot:** In `COLLAPSED_DOT` state (triggered via **Minimize** in the Action Menu), `collapsedDot` handles `ACTION_DOWN` / `ACTION_MOVE` / `ACTION_UP` directly with `scaledTouchSlop` and `getLongPressTimeout()`, allowing free dragging while preserving single-tap restore and long-press Action Menu access. Restoring from the dot calls `clampExpandedPosition()` so the full `280dp` pill stays inside screen bounds.
 
 ---
 
@@ -72,17 +73,17 @@ WindowManager.LayoutParams(
 To achieve sub-100ms syncing across smartboards, phone companions, and web dashboards without race conditions:
 
 1. **0ms Optimistic UI:** Tapping `+1`, `-1`, `Reset`, or switching subjects updates local state and UI immediately.
-2. **Realtime Broadcast (`realtime:classroom:<classroom_id>`):** Both Android (`SupabaseSyncClient` over OkHttp WebSocket) and `web/` (`supabase-js` channel) broadcast lightweight `score_update` and `subject_change` frames directly over WebSockets.
-3. **Atomic Delta RPCs (`SECURITY DEFINER`):** Instead of sending absolute score overwrites, clients call `adjust_score(p_join_code, p_subject_id, p_team, p_delta, p_source)`, `reset_subject_scores(...)`, and `set_active_subject(...)`. Concurrent taps from smartboard + phone never overwrite each other.
+2. **Non-Clobbering Realtime Broadcast (`realtime:classroom:<classroom_id>`):** Both Android (`SupabaseSyncClient` over OkHttp WebSocket) and `web/` (`supabase-js` channel) broadcast lightweight `score_update` (carrying `team` + `delta` or `reset: true` so two simultaneous operators never overwrite each other) and `subject_change` frames directly over WebSockets.
+3. **Atomic Delta RPCs (`SECURITY DEFINER`):** Instead of sending absolute score overwrites, clients call `adjust_score(p_join_code, p_subject_id, p_team, p_delta, p_source)`, `reset_subject_scores(...)`, and `set_active_subject(...)`. Concurrent taps from smartboard + multiple phones never overwrite each other.
 4. **Admin-Only RLS + Join-Code Gating:** Direct table access (`classrooms`, `subjects`, `score_events`) is restricted to authenticated users present in `public.admins` (`is_admin()`). Devices never receive direct table access and authenticate actions via `join_code` inside `SECURITY DEFINER` RPCs.
-5. **Offline-First Queue:** Failed RPC calls enqueue locally (`ScoreStore.pendingActions` on Android; `localStorage` on `/remote`) and flush sequentially on WebSocket reconnect before calling `get_classroom_state` to reconcile.
+5. **Coalesced Offline-First Outbox & Fallback Sync:** On `/remote`, taps enter a single-flight `localStorage` outbox (`coalesceQueue` merges consecutive same-team `ADJUST` deltas with a 350ms debounce, 7.5s `AbortController` fetch timeout, 3s–15s retry backoff, `visibilitychange` wake-up flush, and HTTP Broadcast fallback via `/realtime/v1/api/broadcast`). On Android, `ScoreOverlayService` flushes `ScoreStore.pendingActions` on reconnect and runs a 15-second fallback reconcile when no recent broadcast has arrived.
 
 ---
 
 ## 6. Web Dashboard & Low-Bandwidth PWA (`web/`)
 
 - **Next.js App Router + Tailwind CSS** deployed on Vercel (`Root Directory = web`):
-  - `/remote`: Installable PWA (`public/manifest.json` + `public/sw.js` cache-first static shell) with swipeable subject switcher, large `+1` tap zones, `-1`, two-tap `Reset`, and `?code=` pairing.
+  - `/remote`: Installable PWA (`public/manifest.json` + `public/sw.js` `classscoreboard-v2.2-shell` stale-while-revalidate navigation with 2s timeout fallback) with swipeable subject switcher, large `+1` tap zones, `-1`, two-tap `Reset`, `Queued (N)` badge, and `?code=` pairing.
   - `/admin`: Supabase Auth admin console to create classrooms, rotate Join Codes, and add/remove subjects.
   - `/classroom/[id]`: Live classroom scoreboard and per-subject table.
 
