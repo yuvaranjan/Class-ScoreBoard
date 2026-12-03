@@ -32,6 +32,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,8 +41,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -58,6 +62,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.yuvaranjan.classscoreboard.ui.theme.ClassScoreBoardTheme
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -117,6 +122,19 @@ private fun ScoreboardLauncherScreen(
     var isPairing by remember { mutableStateOf(false) }
     var pairError by remember { mutableStateOf<String?>(null) }
 
+    var availableUpdate by remember { mutableStateOf<ReleaseUpdate?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableIntStateOf(0) }
+    var updateStatusText by remember { mutableStateOf<String?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+
+    LaunchedEffect(Unit) {
+        GitHubUpdateChecker.checkLatestRelease().onSuccess { release ->
+            availableUpdate = release
+        }
+    }
+
     fun refreshLocalState() {
         isPaired = store.isPaired
         classroomName = store.classroomName
@@ -154,7 +172,7 @@ private fun ScoreboardLauncherScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                text = "ClassScoreBoard v2",
+                text = "ClassScoreBoard v${BuildConfig.VERSION_NAME}",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -163,6 +181,104 @@ private fun ScoreboardLauncherScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            availableUpdate?.let { release ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Update Available: v${release.versionName}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        if (release.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = release.releaseNotes,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (isDownloadingUpdate) {
+                            if (downloadProgress in 0..100) {
+                                LinearProgressIndicator(
+                                    progress = { downloadProgress / 100f },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "Downloading ${release.apkName}... $downloadProgress%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                        if (updateStatusText != null) {
+                            Text(
+                                text = updateStatusText!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                val cachedApk = downloadedApkFile
+                                if (cachedApk != null && cachedApk.exists()) {
+                                    if (!ApkUpdater.canInstallPackages(context)) {
+                                        updateStatusText = "Allow \"Install unknown apps\", then tap Install Update."
+                                        ApkUpdater.openUnknownSourcesSettings(context)
+                                    } else {
+                                        ApkUpdater.launchApkInstaller(context, cachedApk)
+                                    }
+                                    return@Button
+                                }
+
+                                isDownloadingUpdate = true
+                                downloadProgress = 0
+                                updateStatusText = null
+                                scope.launch {
+                                    val res = ApkUpdater.downloadApk(
+                                        context = context,
+                                        downloadUrl = release.downloadUrl,
+                                        onProgress = { pct -> downloadProgress = pct }
+                                    )
+                                    isDownloadingUpdate = false
+                                    res.onSuccess { file ->
+                                        downloadedApkFile = file
+                                        if (!ApkUpdater.canInstallPackages(context)) {
+                                            updateStatusText = "Allow \"Install unknown apps\", then tap Install Update."
+                                            ApkUpdater.openUnknownSourcesSettings(context)
+                                        } else {
+                                            ApkUpdater.launchApkInstaller(context, file)
+                                        }
+                                    }.onFailure { err ->
+                                        updateStatusText = err.message ?: "Download failed."
+                                    }
+                                }
+                            },
+                            enabled = !isDownloadingUpdate,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            val label = when {
+                                isDownloadingUpdate -> "Downloading..."
+                                downloadedApkFile != null -> "Install Update"
+                                else -> "Download & Install"
+                            }
+                            Text(label)
+                        }
+                    }
+                }
+            }
 
             // Permissions Card
             Card(
@@ -487,6 +603,40 @@ private fun ScoreboardLauncherScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = updateStatusText?.takeIf { availableUpdate == null }
+                        ?: "Version ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TextButton(
+                    onClick = {
+                        isCheckingUpdate = true
+                        updateStatusText = null
+                        scope.launch {
+                            val res = GitHubUpdateChecker.checkLatestRelease()
+                            isCheckingUpdate = false
+                            res.onSuccess { release ->
+                                availableUpdate = release
+                                if (release == null) {
+                                    updateStatusText = "Up to date (v${BuildConfig.VERSION_NAME})"
+                                }
+                            }.onFailure { err ->
+                                updateStatusText = err.message ?: "Update check failed."
+                            }
+                        }
+                    },
+                    enabled = !isCheckingUpdate
+                ) {
+                    Text(if (isCheckingUpdate) "Checking..." else "Check for Updates")
+                }
             }
         }
     }
