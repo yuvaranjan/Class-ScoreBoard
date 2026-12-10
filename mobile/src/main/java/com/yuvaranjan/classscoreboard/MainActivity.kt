@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -37,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,6 +57,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -129,6 +135,10 @@ private fun ScoreboardLauncherScreen(
     var updateStatusText by remember { mutableStateOf<String?>(null) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
 
+    var collegeWifiEnabled by remember { mutableStateOf(store.collegeWifiAutoLoginEnabled) }
+    var portalConfig by remember { mutableStateOf(store.getCollegeWifiConfig()) }
+    var showPortalSettingsDialog by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
         GitHubUpdateChecker.checkLatestRelease().onSuccess { release ->
             availableUpdate = release
@@ -142,6 +152,8 @@ private fun ScoreboardLauncherScreen(
         teamBName = store.teamBName
         subjects = store.getSubjects()
         activeSubject = store.activeSubject()
+        collegeWifiEnabled = store.collegeWifiAutoLoginEnabled
+        portalConfig = store.getCollegeWifiConfig()
     }
 
     val notificationLauncher = rememberLauncherForActivityResult(
@@ -558,6 +570,59 @@ private fun ScoreboardLauncherScreen(
                 }
             }
 
+            // College Wi-Fi Auto-Login Card (optional per device)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "College Wi-Fi Auto-Login",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Check internet on start, auto-login to portal if offline, and show Reconnect button in overlay menu.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = collegeWifiEnabled,
+                            onCheckedChange = { checked ->
+                                collegeWifiEnabled = checked
+                                store.collegeWifiAutoLoginEnabled = checked
+                                ScoreOverlayService.syncConfig(context)
+                            }
+                        )
+                    }
+
+                    if (collegeWifiEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${portalConfig.username} @ ${portalConfig.serverIp}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            TextButton(onClick = { showPortalSettingsDialog = true }) {
+                                Text("Settings")
+                            }
+                        }
+                    }
+                }
+            }
+
             Text(
                 text = "Tip: Long-press the floating pill to swipe between subjects or tap Move to drag it anywhere on screen.",
                 style = MaterialTheme.typography.bodySmall,
@@ -639,7 +704,110 @@ private fun ScoreboardLauncherScreen(
                 }
             }
         }
+
+        if (showPortalSettingsDialog) {
+            CollegeWifiSettingsDialog(
+                initialConfig = portalConfig,
+                onDismiss = { showPortalSettingsDialog = false },
+                onReset = {
+                    val defaults = store.resetCollegeWifiConfig()
+                    portalConfig = defaults
+                    defaults
+                },
+                onSave = { updated ->
+                    store.saveCollegeWifiConfig(updated)
+                    portalConfig = store.getCollegeWifiConfig()
+                    showPortalSettingsDialog = false
+                }
+            )
+        }
     }
+}
+
+@Composable
+private fun CollegeWifiSettingsDialog(
+    initialConfig: CollegeWifiConfig,
+    onDismiss: () -> Unit,
+    onReset: () -> CollegeWifiConfig,
+    onSave: (CollegeWifiConfig) -> Unit
+) {
+    var username by remember { mutableStateOf(initialConfig.username) }
+    var password by remember { mutableStateOf(initialConfig.password) }
+    var serverIp by remember { mutableStateOf(initialConfig.serverIp) }
+    var showPassword by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("College Wi-Fi Portal Settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        TextButton(onClick = { showPassword = !showPassword }) {
+                            Text(if (showPassword) "Hide" else "Show")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = serverIp,
+                    onValueChange = { serverIp = it },
+                    label = { Text("Server IP") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = {
+                        val defaults = onReset()
+                        username = defaults.username
+                        password = defaults.password
+                        serverIp = defaults.serverIp
+                    }
+                ) {
+                    Text("Reset")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        CollegeWifiConfig(
+                            username = username,
+                            password = password,
+                            serverIp = serverIp
+                        )
+                    )
+                }
+            ) {
+                Text("Save")
+            }
+        }
+    )
 }
 
 @Composable

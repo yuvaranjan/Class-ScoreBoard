@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-10
+
+### Added
+- **Optional College Wi-Fi Auto-Login & Reconnect (`:mobile` Android only)**:
+  - Added a per-device **College Wi-Fi Auto-Login** toggle (`OFF` by default) in `MainActivity` backed by `ScoreStore`, plus a **Portal Settings** dialog defaulting to `25am040` / `123456` / `172.100.64.1` (`CollegeWifiConfig`).
+  - Added `CollegeWifiClient` and `AndroidWifiConnectionFactory` (ported from `WifiLogin`) to probe real internet access (`connectivitycheck.gstatic.com/generate_204`) on overlay startup when enabled, automatically log into the college captive portal (including stale-session cleanup) if offline, and reconnect/reconcile Supabase sync in the background.
+  - Added a **Reconnect Wi-Fi** button in the long-press Action Menu (`overlay_scoreboard.xml`, visible only when College Wi-Fi Auto-Login is enabled) to manually trigger portal login and force-reconnect Supabase sync.
+
+### Release
+- Bumped `:mobile` to `versionCode = 6`, `versionName = "2.4"` and published signed APK at `releases/ClassScoreBoard-v2.4.apk`.
+
 ## [2.3.0] - 2026-12-03
 
 ### Added

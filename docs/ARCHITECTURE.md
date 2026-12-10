@@ -45,6 +45,7 @@ WindowManager.LayoutParams(
   - `AndroidManifest.xml` declares `FOREGROUND_SERVICE_SPECIAL_USE`, `android:foregroundServiceType="specialUse"`, and `android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE`.
   - `ScoreOverlayService.startAsForeground()` calls the 3-argument `startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)` on API 34+ and falls back to the 2-argument `startForeground(id, notification)` on API 33.
 - `POST_NOTIFICATIONS` is requested in `MainActivity` so the persistent low-importance notification remains visible and includes a **Stop** action.
+- `android:usesCleartextTraffic="true"` is enabled in `AndroidManifest.xml` so optional college captive portal HTTP requests (`http://<serverIp>:2280`, `:2281`) and `http://connectivitycheck.gstatic.com/generate_204` work on Android 13+.
 
 ---
 
@@ -65,6 +66,10 @@ WindowManager.LayoutParams(
 | `pos_x_percent` | `Float` | `0.95f` | Normalized horizontal position (`0f..1f`) |
 | `pos_y_percent` | `Float` | `0.04f` | Normalized vertical position (`0f..1f`) |
 | `is_collapsed` | `Boolean` | `false` | Restores dot state if service restarts |
+| `college_wifi_auto_login` | `Boolean` | `false` | Per-device toggle for college Wi-Fi check/auto-login & overlay menu button |
+| `college_wifi_username` | `String` | `"25am040"` | College captive portal username |
+| `college_wifi_password` | `String` | `"123456"` | College captive portal password |
+| `college_wifi_server_ip` | `String` | `"172.100.64.1"` | College captive portal server IP |
 
 ---
 
@@ -93,3 +98,12 @@ To achieve sub-100ms syncing across smartboards, phone companions, and web dashb
 
 - `GitHubUpdateChecker` queries `https://api.github.com/repos/yuvaranjan/Class-ScoreBoard/releases/latest` on launch, ignores drafts/prereleases, compares numeric semver segments against `BuildConfig.VERSION_NAME`, and finds the `.apk` release asset.
 - `ApkUpdater` streams the APK to `cacheDir/updates/ClassScoreBoard-update.apk` with progress reporting, verifies `packageManager.canRequestPackageInstalls()` (`REQUEST_INSTALL_PACKAGES`), and launches Android's package installer via `FileProvider` (`${applicationId}.fileprovider`, `res/xml/file_paths.xml`).
+
+---
+
+## 8. College Wi-Fi Connectivity Check & Portal Auto-Login (`:mobile` Only)
+
+- **Opt-In Per Device:** `ScoreStore.collegeWifiAutoLoginEnabled` defaults to `false`. When disabled, `ScoreOverlayService` connects directly to Supabase and hides `btnWifiReconnect` in `overlay_scoreboard.xml`.
+- **Startup Probe (`CollegeWifiClient.hasInternetAccess`):** When enabled, `ScoreOverlayService` opens the overlay immediately and checks `NetworkCapabilities` (`NET_CAPABILITY_INTERNET`, not `NET_CAPABILITY_CAPTIVE_PORTAL`, `NET_CAPABILITY_VALIDATED`) followed by an HTTP `204` probe to `http://connectivitycheck.gstatic.com/generate_204` so silently expired portal sessions are detected.
+- **Wi-Fi-Bound Portal Login (`AndroidWifiConnectionFactory` + `CollegeWifiClient`):** If offline, `AndroidWifiConnectionFactory` binds `HttpURLConnection` directly to the Wi-Fi `Network` (falling back to a `NetworkRequest` for `TRANSPORT_WIFI` without `NET_CAPABILITY_INTERNET`). `CollegeWifiClient.login` posts credentials with Desktop Chrome headers and a per-run cookie jar to `http://<serverIp>:2280/submit/user_login.php`, clears stale sessions via `del_old_user_session.php` on concurrent-login errors, and verifies `:2281/submit/status_popup.php`.
+- **Reconnect & Reconcile:** On login success (both on startup and via the Action Menu `Reconnect Wi-Fi` button), `ScoreOverlayService` calls `SupabaseSyncClient.connectRealtime(classroomId, forceReconnect = true)` and flushes `ScoreStore.pendingActions` via `reconcileWithServer()`.

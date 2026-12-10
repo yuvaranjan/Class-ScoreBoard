@@ -77,6 +77,49 @@ class ScoreStore(context: Context) {
             prefs.edit().putBoolean(KEY_IS_COLLAPSED, value).apply()
         }
 
+    var collegeWifiAutoLoginEnabled: Boolean
+        get() = prefs.getBoolean(KEY_COLLEGE_WIFI_AUTO_LOGIN, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_COLLEGE_WIFI_AUTO_LOGIN, value).apply()
+        }
+
+    fun getCollegeWifiConfig(): CollegeWifiConfig {
+        val username = prefs.getString(KEY_COLLEGE_WIFI_USERNAME, null)
+            ?.takeIf { it.isNotBlank() } ?: CollegeWifiConfig.DEFAULT_USERNAME
+        val password = prefs.getString(KEY_COLLEGE_WIFI_PASSWORD, null)
+            ?.takeIf { it.isNotEmpty() } ?: CollegeWifiConfig.DEFAULT_PASSWORD
+        val serverIp = prefs.getString(KEY_COLLEGE_WIFI_SERVER_IP, null)
+            ?.takeIf { it.isNotBlank() } ?: CollegeWifiConfig.DEFAULT_SERVER_IP
+        return CollegeWifiConfig(
+            username = username,
+            password = password,
+            serverIp = serverIp
+        )
+    }
+
+    fun saveCollegeWifiConfig(config: CollegeWifiConfig) {
+        prefs.edit()
+            .putString(
+                KEY_COLLEGE_WIFI_USERNAME,
+                config.username.trim().ifEmpty { CollegeWifiConfig.DEFAULT_USERNAME }
+            )
+            .putString(
+                KEY_COLLEGE_WIFI_PASSWORD,
+                config.password.ifEmpty { CollegeWifiConfig.DEFAULT_PASSWORD }
+            )
+            .putString(
+                KEY_COLLEGE_WIFI_SERVER_IP,
+                config.serverIp.trim().ifEmpty { CollegeWifiConfig.DEFAULT_SERVER_IP }
+            )
+            .apply()
+    }
+
+    fun resetCollegeWifiConfig(): CollegeWifiConfig {
+        val defaults = CollegeWifiConfig()
+        saveCollegeWifiConfig(defaults)
+        return defaults
+    }
+
     val isPaired: Boolean
         get() = !joinCode.isNullOrBlank() && !classroomId.isNullOrBlank()
 
@@ -321,6 +364,10 @@ class ScoreStore(context: Context) {
         private const val KEY_POS_X_PERCENT = "pos_x_percent"
         private const val KEY_POS_Y_PERCENT = "pos_y_percent"
         private const val KEY_IS_COLLAPSED = "is_collapsed"
+        private const val KEY_COLLEGE_WIFI_AUTO_LOGIN = "college_wifi_auto_login"
+        private const val KEY_COLLEGE_WIFI_USERNAME = "college_wifi_username"
+        private const val KEY_COLLEGE_WIFI_PASSWORD = "college_wifi_password"
+        private const val KEY_COLLEGE_WIFI_SERVER_IP = "college_wifi_server_ip"
         private const val KEY_LEGACY_SCORE_A = "score_a"
         private const val KEY_LEGACY_SCORE_B = "score_b"
 

@@ -4,12 +4,12 @@ A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ inte
 
 ---
 
-## Features (v2.3.0)
+## Features (v2.4.0)
 
 - **Always-on-top Floating Overlay (`WindowManager` + native XML views)**
   - **Active Subject & Sync Bar**: Displays the current subject name and live cloud sync indicator dot (`Green` = Live, `Amber` = Connecting/Syncing, `Red`/`Slate` = Offline) above the pill.
   - **State A — Active Split Pill (`280dp × 76dp`)**: High-contrast Deep Blue (`#1E40AF`) vs Crimson (`#B91C1C`) halves with `32sp` tabular scores, `12sp` uppercase team labels, scale-pop animation, and `+1` flash feedback.
-  - **State B — Action Menu Drawer**: Long-press the pill (`~500ms`) to expand a **swipeable Subject Strip** (`◀  SUBJECT (1/N)  ▶`) plus `-1 A`, `-1 B`, `Minimize`, `Reset`, `Move`, and `Close` directly below (or above when positioned in the bottom half of the screen).
+  - **State B — Action Menu Drawer**: Long-press the pill (`~500ms`) to expand a **swipeable Subject Strip** (`◀  SUBJECT (1/N)  ▶`) plus `-1 A`, `-1 B`, `Minimize`, `Reset`, `Move`, `Close`, and an optional `Reconnect Wi-Fi` button (shown when College Wi-Fi Auto-Login is enabled) directly below (or above when positioned in the bottom half of the screen).
   - **State C — Drag Mode**: Tap `Move` to highlight the pill and drag it freely anywhere on screen; release to lock and save normalized coordinates.
   - **State D — Minimized Translucent Dot (`48dp × 48dp`, 35% opacity)**: Tucks away with a split blue/red ring so it doesn't distract from lessons, and can be dragged directly anywhere on screen.
 - **Fast Supabase Sync & Multi-Subject Classrooms (v2.0)**
@@ -21,6 +21,8 @@ A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ inte
   - **`/admin` & `/classroom/[id]`**: Admin classroom manager and real-time live scoreboard view.
 - **GitHub Releases Auto-Update (v2.1)**
   - Silently checks `yuvaranjan/Class-ScoreBoard` Releases on launch and offers one-tap **Download & Install** when a newer APK release is published.
+- **Optional College Wi-Fi Auto-Login (`:mobile` Android only)**
+  - Per-device toggle (`OFF` by default) in the launcher with configurable portal credentials (defaults: `25am040` @ `172.100.64.1`). When enabled, starting the scoreboard checks internet access in the background, logs into the college captive portal if offline, and exposes a **Reconnect Wi-Fi** button inside the long-press Action Menu.
 - **Smart Board Guardrails**
   - `250ms` tap debounce to prevent stray `+2` double-taps on 40-point IR touch panels.
   - `FLAG_NOT_FOCUSABLE` keeps touches outside the pill passing straight through to Chrome, Newline Whiteboard, or slides, and never blocks the soft keyboard.
@@ -41,6 +43,7 @@ A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ inte
 | **Action Menu** | Tap `Reset` (twice) | Arms confirmation (`Confirm?`), second tap resets active subject scores to `0` |
 | **Action Menu** | Tap `Move` | Enters **Drag Mode** — drag pill anywhere on screen and release to lock |
 | **Action Menu** | Tap `Close` | Stops the overlay foreground service |
+| **Action Menu** | Tap `Reconnect Wi-Fi` *(when enabled)* | Re-authenticates with the college Wi-Fi captive portal and reconnects cloud sync |
 | **Action Menu** | Tap outside menu or tap pill | Closes menu back to **Active Pill** |
 | **Minimized Dot** | Single tap | Restores **Active Pill** (clamped safely on screen) |
 | **Minimized Dot** | Drag | Moves the minimized dot anywhere on screen and saves position |
@@ -53,13 +56,13 @@ A cloud-synced, offline-first floating scoreboard overlay for **Android 13+ inte
 Pre-built signed APKs are stored in [`releases/`](releases/).
 
 ### Option 1: USB Drive (Smart Board)
-1. Copy `releases/ClassScoreBoard-v2.3.apk` to a USB flash drive.
+1. Copy `releases/ClassScoreBoard-v2.4.apk` to a USB flash drive.
 2. Plug the USB drive into the smart board, open its File Manager, and tap the APK to install (allow **Install unknown apps** if prompted).
 3. Open **ClassScoreBoard**, grant **Display over other apps** and **Notifications**, enter your classroom **Join Code** (or use offline mode), and tap **Start Scoreboard**.
 
 ### Option 2: ADB (Phone or Smart Board)
 ```powershell
-adb install -r releases/ClassScoreBoard-v2.3.apk
+adb install -r releases/ClassScoreBoard-v2.4.apk
 ```
 
 ---
@@ -98,6 +101,7 @@ ClassScoreBoard/
 │       │   ├── ScoreStore.kt                    # SharedPreferences persistence, subjects & offline queue
 │       │   ├── Models.kt                        # SubjectScore, ClassroomSnapshot, PendingAction, SyncStatus
 │       │   ├── SupabaseSyncClient.kt            # OkHttp PostgREST RPC + Realtime Broadcast WebSocket
+│       │   ├── CollegeWifiClient.kt             # Wi-Fi-bound captive portal login & 204 internet probe
 │       │   ├── GitHubUpdateChecker.kt           # GitHub Releases API semver update checker
 │       │   └── ApkUpdater.kt                    # In-app APK downloader & FileProvider installer
 │       └── res/
@@ -118,7 +122,7 @@ ClassScoreBoard/
 ├── tv/                                          # Default Android TV module (reserved)
 ├── docs/
 │   └── ARCHITECTURE.md                          # Technical architecture & sync design
-├── releases/                                    # Signed sideload-ready APKs (v1.0, v2.0, v2.1, v2.2, v2.3)
+├── releases/                                    # Signed sideload-ready APKs (v1.0, v2.0, v2.1, v2.2, v2.3, v2.4)
 ├── GEMINI.md                                    # Workspace rule enforcing documentation updates
 └── CHANGELOG.md                                 # Release history
 ```

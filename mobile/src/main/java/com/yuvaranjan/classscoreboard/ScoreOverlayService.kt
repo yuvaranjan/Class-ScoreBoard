@@ -29,6 +29,7 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +93,7 @@ class ScoreOverlayService : Service() {
     private lateinit var btnReset: TextView
     private lateinit var btnMove: TextView
     private lateinit var btnClose: TextView
+    private lateinit var btnWifiReconnect: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -101,7 +103,10 @@ class ScoreOverlayService : Service() {
     private var resetArmed = false
     private var overlayAttached = false
     private var fallbackSyncJob: Job? = null
+    private var wifiLoginJob: Job? = null
+    private var isWifiLoginRunning = false
     private var lastRemoteEventAtMs = 0L
+    private lateinit var collegeWifiClient: CollegeWifiClient
 
     // Drag tracking
     private var dragStartRawX = 0f
@@ -116,6 +121,7 @@ class ScoreOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = ScoreStore(this)
+        collegeWifiClient = CollegeWifiClient(AndroidWifiConnectionFactory(this))
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
         createNotificationChannel()
@@ -128,7 +134,11 @@ class ScoreOverlayService : Service() {
 
         attachOverlay()
         observeSync()
-        connectIfPaired()
+        if (store.collegeWifiAutoLoginEnabled) {
+            ensureInternetAndConnect(runWifiCheck = true)
+        } else {
+            connectIfPaired()
+        }
         _isRunning.value = true
     }
 
@@ -138,10 +148,22 @@ class ScoreOverlayService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_SYNC_CONFIG, ACTION_START, null -> {
+            ACTION_SYNC_CONFIG -> {
                 if (overlayAttached) {
-                    syncFromStore()
+                    syncFromStore(preserveState = true)
                     connectIfPaired()
+                }
+            }
+            ACTION_START, null -> {
+                if (overlayAttached) {
+                    syncFromStore(preserveState = false)
+                    if (store.collegeWifiAutoLoginEnabled &&
+                        SupabaseSyncClient.syncStatus.value != SyncStatus.LIVE
+                    ) {
+                        ensureInternetAndConnect(runWifiCheck = true)
+                    } else {
+                        connectIfPaired()
+                    }
                 }
             }
         }
@@ -150,6 +172,8 @@ class ScoreOverlayService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        wifiLoginJob?.cancel()
+        wifiLoginJob = null
         fallbackSyncJob?.cancel()
         fallbackSyncJob = null
         serviceScope.cancel()
@@ -252,6 +276,7 @@ class ScoreOverlayService : Service() {
         btnReset = overlayRoot.findViewById(R.id.btnReset)
         btnMove = overlayRoot.findViewById(R.id.btnMove)
         btnClose = overlayRoot.findViewById(R.id.btnClose)
+        btnWifiReconnect = overlayRoot.findViewById(R.id.btnWifiReconnect)
 
         val (startX, startY) = computeWindowPositionFromPercent(store.posXPercent, store.posYPercent)
         layoutParams = WindowManager.LayoutParams(
@@ -420,6 +445,10 @@ class ScoreOverlayService : Service() {
 
         btnClose.setOnClickListener {
             stopSelf()
+        }
+
+        btnWifiReconnect.setOnClickListener {
+            triggerManualWifiReconnect()
         }
 
         // Directly draggable minimized dot: tap to restore, long-press for Action Menu, drag to move
@@ -595,10 +624,92 @@ class ScoreOverlayService : Service() {
         }
     }
 
-    private fun connectIfPaired() {
+    private fun ensureInternetAndConnect(runWifiCheck: Boolean) {
+        if (!runWifiCheck || !store.collegeWifiAutoLoginEnabled) {
+            connectIfPaired()
+            return
+        }
+        if (isWifiLoginRunning) return
+
+        wifiLoginJob = serviceScope.launch {
+            isWifiLoginRunning = true
+            setWifiReconnectButtonBusy("Checking Wi-Fi...")
+            if (store.isPaired) {
+                updateSyncDot(SyncStatus.CONNECTING)
+            }
+            try {
+                val online = CollegeWifiClient.hasInternetAccess(this@ScoreOverlayService)
+                if (online) {
+                    connectIfPaired()
+                } else {
+                    runPortalLoginAndReconnect()
+                }
+            } finally {
+                isWifiLoginRunning = false
+                resetWifiReconnectButton()
+            }
+        }
+    }
+
+    private fun triggerManualWifiReconnect() {
+        if (isWifiLoginRunning) return
+
+        wifiLoginJob = serviceScope.launch {
+            isWifiLoginRunning = true
+            if (store.isPaired) {
+                updateSyncDot(SyncStatus.CONNECTING)
+            }
+            try {
+                runPortalLoginAndReconnect()
+            } finally {
+                isWifiLoginRunning = false
+                resetWifiReconnectButton()
+            }
+        }
+    }
+
+    private suspend fun runPortalLoginAndReconnect() {
+        setWifiReconnectButtonBusy("Reconnecting Wi-Fi...")
+        val result = collegeWifiClient.login(store.getCollegeWifiConfig())
+        showWifiLoginToast(result)
+        if (result is WifiLoginResult.Success) {
+            delay(400L)
+            connectIfPaired(forceReconnect = true)
+            if (store.isPaired) {
+                reconcileWithServer()
+            }
+        } else {
+            connectIfPaired()
+        }
+    }
+
+    private fun setWifiReconnectButtonBusy(label: String) {
+        if (::btnWifiReconnect.isInitialized) {
+            btnWifiReconnect.text = label
+            btnWifiReconnect.alpha = 0.65f
+        }
+    }
+
+    private fun resetWifiReconnectButton() {
+        if (::btnWifiReconnect.isInitialized) {
+            btnWifiReconnect.text = "Reconnect Wi-Fi"
+            btnWifiReconnect.alpha = 1f
+        }
+    }
+
+    private fun showWifiLoginToast(result: WifiLoginResult) {
+        val message = when (result) {
+            is WifiLoginResult.Success -> result.message
+            is WifiLoginResult.Failure -> "Wi-Fi login failed: ${result.title}"
+            is WifiLoginResult.Unclear -> "Wi-Fi login unclear"
+        }
+        Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun connectIfPaired(forceReconnect: Boolean = false) {
         val classroomId = store.classroomId
         if (store.isPaired && classroomId != null) {
-            SupabaseSyncClient.connectRealtime(classroomId)
+            SupabaseSyncClient.connectRealtime(classroomId, forceReconnect = forceReconnect)
             startFallbackSyncLoop()
         } else {
             fallbackSyncJob?.cancel()
@@ -667,6 +778,11 @@ class ScoreOverlayService : Service() {
     private fun syncFromStore(preserveState: Boolean = false) {
         tvTeamALabel.text = store.teamAName
         tvTeamBLabel.text = store.teamBName
+        btnWifiReconnect.visibility = if (store.collegeWifiAutoLoginEnabled) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         renderActiveSubject()
 
         val (x, y) = computeWindowPositionFromPercent(store.posXPercent, store.posYPercent)

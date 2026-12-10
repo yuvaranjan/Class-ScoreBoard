@@ -68,8 +68,8 @@ object SupabaseSyncClient {
     private var activeClassroomId: String? = null
     private var reconnectAttempt = 0
 
-    fun connectRealtime(classroomId: String) {
-        if (activeClassroomId == classroomId && webSocket != null) return
+    fun connectRealtime(classroomId: String, forceReconnect: Boolean = false) {
+        if (!forceReconnect && activeClassroomId == classroomId && webSocket != null) return
         disconnectRealtime()
         activeClassroomId = classroomId
         reconnectAttempt = 0
